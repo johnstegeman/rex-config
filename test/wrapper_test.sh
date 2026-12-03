@@ -184,7 +184,21 @@ fi
 # bookmark: the real `workspace add` runs, and then the directory it made is
 # removed, so the wrapper's `cd` into it is the step that fails. Nothing else in
 # this file can make a path disappear out from under a run.
+#
+# The directory is `$6` because that is where the wrapper's argument order puts
+# it: `jj workspace add --colocate --name <name> <path> -r <ref>` with the path
+# as the sixth word. Reordered arguments would make this delete something else,
+# so the guard below checks the word first: with `-r` there instead, the run
+# fails here and loudly rather than removing a directory the wrapper uses.
 if [ "${VANISH:-0}" != 0 ] && [ "${1:-}" = workspace ] && [ "$second" = add ]; then
+  case ${4:-} in
+    --name) ;;
+    *) printf 'wrapper_test: the path is $6 only while the argv is workspace add --colocate --name <name> <path>; argv was: %s\n' "$*" >&2; exit 1 ;;
+  esac
+  case ${7:-} in
+    -r|"") ;;
+    *) printf 'wrapper_test: the path is $6 only while nothing follows it but -r <ref>; argv was: %s\n' "$*" >&2; exit 1 ;;
+  esac
   "$JJ_REAL" "$@"
   status=$?
   if [ -n "${6:-}" ]; then rm -rf -- "$6"; fi
@@ -513,7 +527,7 @@ dest=$tmp/bad-mode
 rm -rf -- "$dest"
 ran=$((ran + 1))
 run_wrapper feat/x1 git feat-x1 origin/main origin "$dest" switch agent "/brainstorming"
-if grep -qx 'worktree' "$tmp/git-words" 2>/dev/null; then
+if [ -s "$tmp/git-words" ] && grep -qx 'worktree' "$tmp/git-words"; then
   fail "an unrecognised mode never reaches git's worktree step" \
     "git was given: $(cat "$tmp/git-words")"
 fi
@@ -1138,6 +1152,12 @@ ran=$((ran + 1))
 RUN_DIR=$tmp/jj-bookmark-taken WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
   feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
 taken="rex-config: could not name feat/x1 in the workspace at $dest (jj bookmark create exited 1); the workspace exists, so run \"jj bookmark set feat/x1 -r @\" there to finish the job; not starting agent"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $tmp/jj-bookmark-taken" "$tmp/out"; then
+  fail "a branch that is already a bookmark still leaves a shell" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
 if grep -q "agent pwd" "$tmp/out" || ! grep -qxF "$taken" "$tmp/err"; then
   fail "a branch that is already a bookmark says what to run, and starts no agent" \
     "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"

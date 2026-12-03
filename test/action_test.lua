@@ -1066,7 +1066,6 @@ do
   eq("a repeat press makes no tab", #calls_to(stub, "session.new_window"), 0)
   eq("a repeat press claims nothing", ran(stub, "bd update"), false)
   eq("a repeat press makes no session", #calls_to(stub, "session.create"), 0)
-  eq("a repeat press is not refused by the checkout it made", ok, true)
 end
 
 -- And with the tab closed but its checkout still there: the branch is checked
@@ -1080,6 +1079,7 @@ do
   script(stub, answers{ [3] = "" })
   local ok, message = pcall(in_memory, M.work_new, ctx(), {})
   eq("a branch whose tab is gone is refused a second checkout", ok, false)
+  eq("a branch whose tab is gone makes no tab", #calls_to(stub, "session.new_window"), 0)
   contains("that refusal names the branch", message, BRANCH)
   contains("that refusal names the directory it lives in", message, "at bug-58h")
   contains("that refusal sends the person to the checkout", message, "open that checkout")

@@ -355,9 +355,14 @@ check_shape() {
   same "$shape: vcs" "$(answer_field vcs)" "$expect_vcs"
   same "$shape: root" "$(answer_field root)" "$want_root"
   same "$shape: base" "$(answer_field base)" "$want_base"
-  # No fixture shape is a bare wrapper, so its base is a checkout itself and main is
-  # that same directory: worth asserting because a shape that quietly became bare
-  # would break it, and main is what the rest of the flow works in.
+  # main is the base here because no fixture shape is a bare wrapper and none
+  # holds a checkout called main below its base: a bare base answers <base>/main
+  # whether or not it exists, and a base that holds a checkout named main answers
+  # that checkout. No shape in the vendored fixture is either of those, which is
+  # why the colocated wrapper that holds one is pinned in detect_test.lua and
+  # built for real by jinit_test.sh -- and worth asserting anyway, because a
+  # shape that quietly became one of the two would be caught here, and main is
+  # what the rest of the flow works in.
   same "$shape: main" "$(answer_field main)" "$want_base"
 
   if [ -n "$notices_expected" ]; then

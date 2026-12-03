@@ -117,7 +117,10 @@ eq("base: a wrapper probed at its own root is its own base", M.base_dir(colocate
 -- the wrapper's sibling instead of one of the checkouts it holds. The listing
 -- names <base>/main, and that is the checkout the flow works in.
 eq("main: the colocated wrapper's main is the workspace beside it", M.main_dir(colocated, "/w/repo"), "/w/repo/main")
-eq("workspace: a new directory is inside the colocated wrapper", M.workspace_dir("/w/repo/main", "feat/x"), "/w/repo/feat-x")
+-- No workspace_dir assertion here: it was the same call the bare-wrapper block
+-- above already makes -- workspace_dir takes only (main, name), so the same two
+-- arguments cannot say anything about the listing. The wrapper property this
+-- block is about is main's, and that is the assertion above.
 
 -- A repository that is just a repository has neither a wrapper nor a main
 -- checkout to name, so it is its own base and its own main.
@@ -125,6 +128,16 @@ local plain = { { path = "/w/foo" } }
 eq("base: a plain repo is its own base", M.base_dir(plain, "/w/foo"), "/w/foo")
 eq("main: a working-tree base is itself", M.main_dir(plain, "/w/foo"), "/w/foo")
 eq("workspace: a plain repo's sibling", M.workspace_dir("/w/foo", "feat/826"), "/w/feat-826")
+
+-- A plain repository that happens to hold a checkout called main -- a worktree
+-- of its own, nothing about jj and nothing bare. The <base>/main rule is about
+-- the listing, not about a colocated wrapper: the primary is a working tree, and
+-- the checkout named main under it is still the one the flow works in, so a new
+-- directory lands inside the repository rather than beside it.
+local holds_main = { { path = "/w/repo" }, { path = "/w/repo/main" }, { path = "/w/repo/feat" } }
+eq("base: a plain repo with a main checkout is still its own base", M.base_dir(holds_main, "/w/repo/feat"), "/w/repo")
+eq("main: a plain repo with a main checkout works in <base>/main", M.main_dir(holds_main, "/w/repo"), "/w/repo/main")
+eq("workspace: a new directory is inside a plain repo with a main checkout", M.workspace_dir("/w/repo/main", "feat/x"), "/w/repo/feat-x")
 
 -- A linked worktree sitting beside the primary instead of under a wrapper: the
 -- listing's first record is still the primary the worktree was added from.

@@ -39,17 +39,42 @@ fail() {
   fi
 }
 
-# What a person installs and reads. Every path here is one of the flow's own:
-# init.lua is the module, new-work.sh is what it runs, fish/ holds the recipes
-# the README links, README.md and the two agent instruction files are what
-# somebody reads first, and test/fixtures is the saved tool output every suite
-# parses rather than asking a tool.
-targets=(init.lua new-work.sh README.md AGENTS.md CLAUDE.md fish test/fixtures)
+# grep's own stderr, for the one assertion that reports a read that broke.
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+errlog=$tmp/grep-err
+
+# What a person installs and reads: everything this repository tracks, minus the
+# two exclusions the header names -- docs/ (history, which may describe what was
+# replaced) and the test suites themselves (which name the old tool in order to
+# assert it is gone). Deriving the list rather than writing one out is the point:
+# a new root file or a new directory is covered the moment it is added, where a
+# positive list would let one in silently.
+targets=()
+while IFS= read -r tracked; do
+  case $tracked in
+    docs/*) continue ;;
+    test/*_test.*) continue ;;
+  esac
+  targets[${#targets[@]}]=$tracked
+done <<<"$(git --no-optional-locks ls-files)"
+
+ran=$((ran + 1))
+if [ "${#targets[@]}" -eq 0 ]; then
+  fail "the gate has something to read" \
+    "git --no-optional-locks ls-files named no file outside docs/ and test/*_test"
+  printf '%d of %d assertions failed\n' "$fails" "$ran"
+  exit 1
+fi
 
 # The words. Each one names either the tool or one of its files or commands:
-# the CLI, its `switch` and `list` verbs, its configuration file, its file-copy
-# list, and its path template.
+# the CLI as a word of its own and in its `switch` and `list` verbs, its
+# configuration file, its file-copy list, and its path template. `-w` on the
+# whole list is what makes the bare `wt` term safe to include: it matches the
+# word and never a longer one.
 words=(
+  -w
+  -e wt
   -e worktrunk
   -e 'wt switch'
   -e 'wt list'
@@ -58,11 +83,22 @@ words=(
   -e worktree-path
 )
 
+# grep's own failure is reported rather than swallowed: exit 1 is "no pattern
+# matched", which is the answer this gate wants, and anything else is a read
+# that broke -- a target that is not there, a pattern it cannot parse -- which
+# would leave the gate green about files it never read.
 ran=$((ran + 1))
-hits=$(grep -rn "${words[@]}" "${targets[@]}" 2>/dev/null)
-if [ -n "$hits" ]; then
-  fail "nothing the flow installs names the tool it replaced" "$hits"
-fi
+hits=$(grep -rn "${words[@]}" "${targets[@]}" 2>"$errlog")
+status=$?
+case $status in
+  0)
+    fail "nothing the flow installs names the tool it replaced" "$hits"
+    ;;
+  1) ;;
+  *)
+    fail "the grep of the tracked files ran" "grep exited $status: $(sed -n 1p "$errlog")"
+    ;;
+esac
 
 # The saved listing itself, and anything like it: a fixture file named for the
 # old tool would be read by a suite as a fixture rather than caught by a grep.
