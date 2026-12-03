@@ -220,6 +220,10 @@ jj_base_records() {
     {
       rest = $0
       while (match(rest, /\{[^{}]*\}/)) {
+        # Anything between the objects is not output jj prints: its template
+        # concatenates the objects with nothing between them, so a brace-less
+        # word or a half object here is a fixture that is not what jj said.
+        if (substr(rest, 1, RSTART - 1) ~ /[^ \t]/) junk = 1
         obj = substr(rest, RSTART, RLENGTH)
         rest = substr(rest, RSTART + RLENGTH)
         seen++
@@ -233,9 +237,19 @@ jj_base_records() {
         else
           printf "refs/remotes/%s/%s\t\n", remote, name
       }
+      # What is left after the last object counts the same way: a record cut
+      # short mid-line leaves its remainder here, where the object pattern
+      # never matched it.
+      if (rest ~ /[^ \t]/) junk = 1
     }
     END {
-      if (seen > named) exit 3
+      # Two shapes of a wrong fixture: a record with no name (jj never prints
+      # one), and text that is not a record at all -- a truncated object or a
+      # line with no braces in it, which matches nothing above and would
+      # otherwise read as a project with no bookmarks and print an empty "@"
+      # row with exit 0. An empty listing is the one shape that is allowed to
+      # say nothing: jj prints nothing at all for a checkout with no bookmarks.
+      if (seen > named || junk) exit 3
     }
   '
 }
@@ -362,6 +376,23 @@ base_chain() {
             if (cut > 1) {
               given = substr(open_name, 1, cut - 1)
               open_name = substr(open_name, cut + 1)
+            }
+          }
+          # The row this question offers for a bookmark that is only on a
+          # remote is name@remote, and that row comes back here as --base.
+          # jj refuses an @ in a bookmark name, so the last @ splits the pair
+          # and there is nothing to guess: left whole, the name and its remote
+          # would both be the one string, and the question would offer a row
+          # with no remote beside a second row for the same bookmark that has
+          # one -- the same base twice, and the first of the two wrong.
+          if (given == "") {
+            at = 0
+            for (i = length(open_name); i > 1; i--) {
+              if (substr(open_name, i, 1) == "@") { at = i; break }
+            }
+            if (at > 1) {
+              given = substr(open_name, at + 1)
+              open_name = substr(open_name, 1, at - 1)
             }
           }
         } else if ("main" in jj_seen) {

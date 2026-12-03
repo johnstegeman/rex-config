@@ -272,6 +272,15 @@ run_bases 'a full refname --base keeps the remote form for a bookmark that is no
   $'feat/colleague@origin\torigin\nmain\t' \
   --vcs jj --base-refs "$tmp/jj-remote-only.json" \
   --base refs/remotes/origin/feat/colleague
+# ... and so does the exact row the question offered: name@remote, which is what
+# a person's last answer was. Left unsplit it would open on a row with no remote
+# and then offer the same bookmark a second time with one.
+run_bases 'a name@remote --base is the bookmark and its remote' \
+  $'feat/colleague@origin\torigin\nmain\t' \
+  --vcs jj --base-refs "$tmp/jj-remote-only.json" --base feat/colleague@origin
+run_bases 'a local bookmark named with @remote opens on it without repeating it' \
+  $'main\torigin\nfeat/x1\tupstream\nlocal-only\t' \
+  --vcs jj --base-refs test/fixtures/jj-bookmarks.json --base main@origin
 
 # jj keeps a locally deleted bookmark as a record with no target, and that name
 # resolves to nothing, so the row is the remote one.
@@ -353,6 +362,18 @@ printf '%s\n' '{"target":["4d7ac2ed680861f071f2c4eda050c819ca5578c8"]}' \
   >"$tmp/jj-mangled.json"
 bases_dies 'a bookmark record with no name' \
   'bases: could not read a bookmark record' --vcs jj --base-refs "$tmp/jj-mangled.json"
+
+# A record cut short, and a line with no record in it at all: neither matches an
+# object, so both would leave nothing to read -- which is also what a checkout
+# with no bookmarks looks like. The empty listing stays the one silent shape; a
+# fixture that is not jj's output dies instead, where a person sees it.
+printf '%s' '{"name":"main","target":["4d7ac2ed680861f071f2c4eda050c819ca5578c8"]}{"name":"feat/x' \
+  >"$tmp/jj-truncated.json"
+bases_dies 'a truncated bookmark record' \
+  'bases: could not read a bookmark record' --vcs jj --base-refs "$tmp/jj-truncated.json"
+printf '%s\n' 'not a bookmark record at all' >"$tmp/jj-braceless.json"
+bases_dies 'a line that is not a bookmark record' \
+  'bases: could not read a bookmark record' --vcs jj --base-refs "$tmp/jj-braceless.json"
 bases_refuses 'neither --main nor --base-refs' \
   'bases: need --main DIR (or --base-refs FILE)' --vcs git
 bases_refuses 'no --vcs' 'bases: need --vcs git or jj' \
