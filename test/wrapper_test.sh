@@ -11,6 +11,13 @@
 # from the ref as it is, that a failed create never starts the agent, and that the
 # answer (a branch, a path, a prompt) is data and not program text.
 #
+# Both vcs are run for real. The jj cases build a real colocated repo -- a git
+# clone with one commit on main and jj's repo on top of it, the shape this flow
+# works in -- and hand the words to a real jj, because what is asserted there is
+# that jj makes the workspace and names the branch while git is never asked to
+# mutate anything. That jj stand-in only records and forwards; the wrapper itself
+# always runs through the machine's own `sh`.
+#
 # The program under test is taken out of the argv the module builds, so this file
 # runs exactly the string Rex hands to `sh -c`.
 set -uo pipefail
@@ -135,6 +142,53 @@ EOF
 
 chmod +x "$bin/git" "$bin/agent" "$bin/agent-killed" "$bin/agent-trapping" "$tmp/shell"
 
+# jj is required, never skipped: the jj cases below build a real colocated repo
+# and read the words back out of a real jj, so a file that skipped them would
+# report green for a path nobody ran. A machine without jj cannot run this file.
+ran=$((ran + 1))
+jj_real=$(command -v jj)
+git_real=$(command -v git)
+if [ -z "$jj_real" ] || [ -z "$git_real" ]; then
+  fail "jj and git are installed" "jj: ${jj_real:-none}, git: ${git_real:-none}"
+  printf '%d of %d assertions failed\n' "$fails" "$ran"
+  exit 1
+fi
+
+# jj records an author on the commit a workspace starts at, so the fixture says
+# who that is: a machine with no jj config and one with a config then run the
+# same, and nothing below asserts the name.
+export JJ_USER="rex-config test" JJ_EMAIL="test@rex-config.invalid"
+
+# The jj PATH: a jj that records and forwards, and a git that records and
+# forwards. A colocated workspace makes jj call git itself for the orphan
+# worktree under it, so the git on this PATH has to be a working git -- and what
+# the jj cases assert is that no fetch and no worktree of the wrapper's own ever
+# reach it.
+jjbin=$tmp/jjbin
+mkdir -p "$jjbin"
+cat >"$jjbin/jj" <<'EOF'
+#!/bin/sh
+for word in "$@"; do printf '%s\n' "$word" >>"${JJ_WORDS:-/dev/null}"; done
+second=${2:-}
+fail=
+case ${1:-} in
+  git) [ "$second" = fetch ] && fail=${FETCH_FAIL:-} ;;
+  workspace) [ "$second" = add ] && fail=${ADD_FAIL:-} ;;
+  bookmark) fail=${BOOKMARK_FAIL:-} ;;
+esac
+if [ -n "$fail" ] && [ "$fail" != 0 ]; then
+  printf 'jj err: %s\n' "$*" >&2
+  exit 1
+fi
+exec "$JJ_REAL" "$@"
+EOF
+cat >"$jjbin/git" <<'EOF'
+#!/bin/sh
+for word in "$@"; do printf '%s\n' "$word" >>"${GIT_WORDS:-/dev/null}"; done
+exec "$GIT_REAL" "$@"
+EOF
+chmod +x "$jjbin/jj" "$jjbin/git"
+
 # The wrapper is run by the machine's own `sh`, resolved here. Every sh the
 # machine has is kept too: the wrapper has to survive a ^C on all of them, and
 # dash is the one whose wait dies first.
@@ -148,23 +202,29 @@ fi
 # the tab's own directory as cwd, and the answer under test as its parameters --
 # the seven values the caller decided before anything was created (branch, vcs,
 # name, ref, remote, path, mode) and then the agent, its arguments and the prompt.
-# WRAPPER_PATH narrows the PATH for the run, RUN_SHELL picks the sh, TEST_SHELL
+# RUN_DIR is that directory -- the main checkout -- and defaults to the stand-in
+# start dir the git cases use. WRAPPER_PATH narrows the PATH for the run (the jj
+# cases point it at the recording jj), RUN_SHELL picks the sh, TEST_SHELL
 # replaces the stand-in shell, GIT_EXIT and GIT_FAIL make the stand-in git fail,
-# and STDIN_FROM is what the pane's stdin is (a file of commands, for a fallback
-# sh that is not a stub). The stand-ins' records are cleared first, so an
-# assertion that something never ran reads that run alone. Sets $status and leaves
-# stdout in $tmp/out, stderr in $tmp/err.
+# FETCH_FAIL, ADD_FAIL and BOOKMARK_FAIL make the stand-in jj fail one step, and
+# STDIN_FROM is what the pane's stdin is (a file of commands, for a fallback sh
+# that is not a stub). The stand-ins' records are cleared first, so an assertion
+# that something never ran reads that run alone. Sets $status and leaves stdout in
+# $tmp/out, stderr in $tmp/err.
 run_wrapper() {
   local branch=$1 vcs=$2 name=$3 ref=$4 remote=$5 dir=$6 mode=$7
   shift 7
-  rm -f "$tmp/git-words" "$tmp/git-env"
+  rm -f "$tmp/git-words" "$tmp/git-env" "$tmp/jj-words"
   (
-    cd "$start" || exit 1
+    cd "${RUN_DIR:-$start}" || exit 1
     PATH=${WRAPPER_PATH:-$bin:$PATH}
     SHELL=${TEST_SHELL:-$tmp/shell}
     GIT_WORDS=$tmp/git-words GIT_ENV=$tmp/git-env
     GIT_EXIT=${GIT_EXIT:-0} GIT_FAIL=${GIT_FAIL:-}
-    export PATH SHELL GIT_WORDS GIT_ENV GIT_EXIT GIT_FAIL
+    GIT_REAL=$git_real JJ_WORDS=$tmp/jj-words JJ_REAL=$jj_real
+    FETCH_FAIL=${FETCH_FAIL:-} ADD_FAIL=${ADD_FAIL:-} BOOKMARK_FAIL=${BOOKMARK_FAIL:-}
+    export PATH SHELL GIT_WORDS GIT_ENV GIT_EXIT GIT_FAIL GIT_REAL
+    export JJ_WORDS JJ_REAL FETCH_FAIL ADD_FAIL BOOKMARK_FAIL
     "${RUN_SHELL:-$sh_bin}" -c "$script" sh \
       "$branch" "$vcs" "$name" "$ref" "$remote" "$dir" "$mode" "$@"
   ) >"$tmp/out" 2>"$tmp/err" <"${STDIN_FROM:-/dev/null}"
@@ -755,14 +815,14 @@ if [ "$status" -ne 0 ] || ! grep -qx "fallback shell pwd: $dest" "$tmp/out"; the
     "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
-# A vcs this tab cannot create yet: nothing is mutated, the one line names the
+# A vcs this tab cannot create: nothing is mutated, the one line names the
 # branch and the vcs, no agent starts, and the shell still opens in the tab's
-# directory. (The jj create is the tab's next step, and it replaces this refusal
-# rather than arriving as a silent git fallback.)
-dest=$tmp/jj
+# directory. jj is not that word any more -- it has a create of its own below --
+# so this names a vcs the flow does not detect at all.
+dest=$tmp/cvs
 rm -rf -- "$dest"
 ran=$((ran + 1))
-run_wrapper feat/x1 jj feat-x1 main origin "$dest" create agent "/brainstorming"
+run_wrapper feat/x1 cvs feat-x1 main origin "$dest" create agent "/brainstorming"
 if [ -e "$tmp/git-words" ]; then
   fail "nothing runs git in a project this tab does not create" \
     "git was given: $(cat "$tmp/git-words")"
@@ -775,11 +835,249 @@ if grep -q "agent pwd" "$tmp/out" || ! grep -qx "shell pwd: $start" "$tmp/out"; 
 fi
 
 ran=$((ran + 1))
-if ! grep -qxF 'rex-config: creating a checkout for feat/x1 in a jj checkout is not in this tab yet; feat/x1 was not created' \
+if ! grep -qxF 'rex-config: creating a checkout for feat/x1 in a cvs checkout is not in this tab yet; feat/x1 was not created' \
   "$tmp/err"; then
   fail "an unsupported vcs names the branch and the vcs" "stderr: $(cat "$tmp/err")"
 fi
 
+# jj, for real. A colocated repo of the shape this flow works in: a git clone
+# with one commit on main and jj's repo on top of it, so `main` is a bookmark and
+# the working copy is jj's. Each case gets its own repo, because a workspace name
+# is unique within one, and a case that shared a repo would depend on the case
+# that ran before it.
+jj_fixture() {
+  local repo=$1
+  rm -rf -- "$repo"
+  mkdir -p -- "$repo"
+  git init -q -b main "$repo"
+  printf 'one\n' >"$repo/main.txt"
+  git -C "$repo" add main.txt
+  git -C "$repo" -c user.name="rex-config test" \
+    -c user.email="test@rex-config.invalid" commit -qm one
+  ( cd -- "$repo" && "$jj_real" git init --colocate ) >/dev/null 2>&1
+  ran=$((ran + 1))
+  if [ ! -d "$repo/.jj" ] || [ ! -d "$repo/.git" ]; then
+    fail "the jj fixture at $repo is a colocated repo" \
+      "jj git init --colocate left no .jj beside the .git"
+  fi
+}
+
+# The words jj was given, for a failure message: one per line reads badly there,
+# so they are joined.
+jj_words() {
+  if [ -s "$tmp/jj-words" ]; then
+    tr '\n' ' ' <"$tmp/jj-words"
+  else
+    printf '(jj was given nothing)'
+  fi
+}
+
+# The create, against a real jj: the workspace is registered under the sanitized
+# directory name rather than the branch, it starts at the ref, and the bookmark
+# that names the branch is made inside it -- on the empty commit the workspace's
+# working copy is, which is what `-r @` says.
+dest=$tmp/jj-create-wt
+jj_fixture "$tmp/jj-create"
+
+ran=$((ran + 1))
+RUN_DIR=$tmp/jj-create WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ]; then
+  fail "a jj create run finishes" "exit $status: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+printf 'workspace\nadd\n--colocate\n--name\nfeat-x1\n%s\n-r\nmain\nbookmark\ncreate\nfeat/x1\n-r\n@\n' \
+  "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/jj-words"; then
+  fail "a jj create adds a workspace under the sanitized name, then names the branch in it"
+fi
+# The bookmark is on the workspace's own empty commit, not on the main
+# checkout's -- `-r @` run from the wrong directory would name the branch all
+# the same, because bookmarks belong to the repo rather than the workspace, so
+# what is compared is the commit each one is at.
+ran=$((ran + 1))
+bookmarked=$( cd -- "$dest" && "$jj_real" log --no-graph -r feat/x1 -T 'commit_id' 2>/dev/null )
+workspace_at=$( cd -- "$dest" && "$jj_real" log --no-graph -r @ -T 'commit_id' 2>/dev/null )
+if [ -z "$bookmarked" ] || [ "$bookmarked" != "$workspace_at" ]; then
+  fail "the branch is named on the new workspace's own working copy" \
+    "feat/x1 is at ${bookmarked:-nothing}, the workspace's @ is at ${workspace_at:-nothing}"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "the agent runs in the jj workspace" "output: $(cat "$tmp/out")"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "shell pwd: $dest" "$tmp/out"; then
+  fail "the shell lands in the jj workspace" "output: $(cat "$tmp/out")"
+fi
+
+# The wrapper asks git for nothing at all in a jj checkout. jj itself calls git
+# for the colocated worktree it makes -- `worktree add --orphan -b
+# jj-worktree-<hash> ...` -- which is jj's business rather than this tab's, so
+# the claim is read off the words that could only be the wrapper's: a fetch, or a
+# create naming the branch.
+ran=$((ran + 1))
+if [ -e "$tmp/git-words" ] && grep -qx 'fetch' "$tmp/git-words"; then
+  fail "a jj checkout is never fetched with git" \
+    "git was given: $(tr '\n' ' ' <"$tmp/git-words")"
+fi
+
+ran=$((ran + 1))
+if [ -e "$tmp/git-words" ] && grep -qxF -- 'feat/x1' "$tmp/git-words"; then
+  fail "a jj checkout never adds a git worktree for the branch" \
+    "git was given: $(tr '\n' ' ' <"$tmp/git-words")"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 0 ]; then
+  fail "a jj create says nothing of its own" "stderr: $(cat "$tmp/err")"
+fi
+
+# A fetch that fails in a jj checkout is the same bargain as git's: one line says
+# the ref is as it was, and the workspace and its bookmark are made anyway.
+dest=$tmp/jj-fetch-failed-wt
+jj_fixture "$tmp/jj-fetch-failed"
+
+ran=$((ran + 1))
+FETCH_FAIL=1 RUN_DIR=$tmp/jj-fetch-failed WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main origin "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $dest" "$tmp/out"; then
+  fail "a failed jj fetch still leaves a shell in the new workspace" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -qxF 'rex-config: could not fetch origin; feat/x1 starts from main as it is' "$tmp/err"; then
+  fail "a failed jj fetch names the remote, the branch and the ref" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed jj fetch says exactly one rex-config line" "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+printf 'git\nfetch\n--remote\norigin\nworkspace\nadd\n--colocate\n--name\nfeat-x1\n%s\n-r\nmain\nbookmark\ncreate\nfeat/x1\n-r\n@\n' \
+  "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/jj-words"; then
+  fail "a failed jj fetch does not stop the workspace or its bookmark"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "a failed jj fetch does not stop the agent" "output: $(cat "$tmp/out")"
+fi
+
+# A workspace add that fails: jj has said why on the pane, no agent is started,
+# no bookmark is attempted -- there is no workspace to name one in -- and the one
+# line names the branch, the path and the step that failed. That step is jj's, so
+# the line names jj's command rather than git's.
+dest=$tmp/jj-add-failed-wt
+jj_fixture "$tmp/jj-add-failed"
+
+ran=$((ran + 1))
+ADD_FAIL=1 RUN_DIR=$tmp/jj-add-failed WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $tmp/jj-add-failed" "$tmp/out"; then
+  fail "a failed jj workspace add still leaves a shell in the tab's directory" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out"; then
+  fail "a failed jj workspace add never starts the agent" "output: $(cat "$tmp/out")"
+fi
+
+ran=$((ran + 1))
+if grep -qx 'bookmark' "$tmp/jj-words"; then
+  fail "a failed jj workspace add asks jj for no bookmark" "jj was given: $(jj_words)"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed jj workspace add says exactly one rex-config line" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -qxF "rex-config: could not create feat/x1 at $dest (jj workspace add exited 1); not starting agent" \
+  "$tmp/err"; then
+  fail "a failed jj workspace add names the branch, the path and the step" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -q 'jj err: workspace add' "$tmp/err"; then
+  fail "a failed jj workspace add leaves jj's own words on the pane" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+# The workspace was made and only the bookmark is missing, so the one line has to
+# name the workspace that now exists and the command that finishes the job: what
+# is left to do is one command, and the person reading it can run it.
+dest=$tmp/jj-bookmark-failed-wt
+jj_fixture "$tmp/jj-bookmark-failed"
+
+ran=$((ran + 1))
+BOOKMARK_FAIL=1 RUN_DIR=$tmp/jj-bookmark-failed WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $tmp/jj-bookmark-failed" "$tmp/out"; then
+  fail "a failed jj bookmark still leaves a shell" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out"; then
+  fail "a failed jj bookmark never starts the agent" "output: $(cat "$tmp/out")"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed jj bookmark says exactly one rex-config line" "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+unfinished="rex-config: could not name feat/x1 in the workspace at $dest (jj bookmark create exited 1); the workspace exists, so run \"jj bookmark create feat/x1 -r @\" there to finish the job; not starting agent"
+if ! grep -qxF "$unfinished" "$tmp/err"; then
+  fail "a failed jj bookmark names the workspace that exists and the command that finishes the job" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if [ ! -d "$dest" ]; then
+  fail "a failed jj bookmark leaves the workspace the line names" "$dest is not there"
+fi
+
+# An attach: the branch already exists, so the workspace starts from it and no
+# bookmark is made -- nothing is renamed, and the branch keeps the commit it has.
+dest=$tmp/jj-attach-wt
+jj_fixture "$tmp/jj-attach"
+( cd -- "$tmp/jj-attach" && "$jj_real" bookmark create feat/x1 -r main ) >/dev/null 2>&1
+
+ran=$((ran + 1))
+branch_at=$( cd -- "$tmp/jj-attach" && "$jj_real" log --no-graph -r feat/x1 -T 'commit_id' 2>/dev/null )
+if [ -z "$branch_at" ]; then
+  fail "the attach fixture has a branch to attach" \
+    "feat/x1 does not resolve in $tmp/jj-attach"
+fi
+
+ran=$((ran + 1))
+RUN_DIR=$tmp/jj-attach WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 feat/x1 "" "$dest" attach agent "/brainstorming"
+printf 'workspace\nadd\n--colocate\n--name\nfeat-x1\n%s\n-r\nfeat/x1\n' "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/jj-words"; then
+  fail "an attach adds the workspace from the branch, and names no bookmark"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "an attach starts the agent in the jj workspace" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
 
 if [ "$fails" -ne 0 ]; then
   printf '%d of %d assertions failed\n' "$fails" "$ran"

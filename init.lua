@@ -576,16 +576,30 @@ if [ -e "$path" ]; then
   leave_shell
 fi
 
-# Only git makes a checkout here. Everything below mutates VCS state, and in a jj
-# checkout that is jj's to do: `git fetch` and `git worktree add` there are the
-# corruption this flow exists to avoid. So a vcs this wrapper cannot create is
-# refused by name before any of the steps below runs, rather than served by
-# git's.
+# Every step below mutates VCS state, and in a jj checkout that is jj's to do:
+# `git fetch` and `git worktree add` in one are the corruption this flow exists
+# to avoid. So the jj path below is jj's own commands and never git's, and a vcs
+# that is neither is refused by name before any of the steps runs, rather than
+# served by git's. The command a create failure names is the one this vcs has.
 case $vcs in
-  git) ;;
+  git) create_step="git worktree add" ;;
+  jj) create_step="jj workspace add" ;;
   *)
     printf 'rex-config: creating a checkout for %s in a %s checkout is not in this tab yet; %s was not created\n' \
       "$branch" "$vcs" "$branch" >&2
+    leave_shell
+    ;;
+esac
+
+# A mode that is neither create nor attach is a caller bug, refused here beside
+# the path guards above, before the fetch: an attach on a word nobody defined
+# would put a branch in a directory nobody asked for, and there is nothing to
+# learn about that from the network.
+case $mode in
+  create|attach) ;;
+  *)
+    printf 'rex-config: %s is not create or attach; %s was not created\n' \
+      "$mode" "$branch" >&2
     leave_shell
     ;;
 esac
@@ -600,28 +614,55 @@ esac
 # credential prompt, and a slow network is worth waiting out in a pane somebody
 # asked for. Its stdin is /dev/null as well, so nothing can read from the pane.
 #
-# git's own last words are dropped: the line below says what failed and what
-# happens next, and a failed fetch is not the reason to fill the pane.
+# git's or jj's own last words are dropped: the line below says what failed and
+# what happens next, and a failed fetch is not the reason to fill the pane.
 fetch_remote() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout 30 git fetch --quiet "$remote" </dev/null >/dev/null 2>&1
+    timeout 30 "$@" </dev/null >/dev/null 2>&1
   elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout 30 git fetch --quiet "$remote" </dev/null >/dev/null 2>&1
+    gtimeout 30 "$@" </dev/null >/dev/null 2>&1
   else
-    git fetch --quiet "$remote" </dev/null >/dev/null 2>&1
+    "$@" </dev/null >/dev/null 2>&1
   fi
 }
 
-# The checkout, made by git: `worktree add -b <branch> <path> <ref>` names the
-# ref with the branch and checks it out, and `worktree add <path> <branch>`
-# attaches a branch that already exists. The path is the caller's, so git's reply
-# is not read at all, and the ref is sent only when there is one -- an empty word
-# would ask git for a revision nobody named, while the base checkout's HEAD is
-# what a branch starts from when the question named nothing. A mode that is
-# neither is a caller bug, refused by name here like the path guards above: an
-# attach on a word nobody defined would put a branch in a directory nobody asked
-# for.
+# What the fetch is belongs to the vcs the flow detected: git fetches the remote
+# it was given, while a jj checkout fetches through `jj git fetch --remote`, so no
+# git process of this wrapper's ever opens that repository. Neither fetch is
+# fatal; see below.
+fetch_base() {
+  if [ "$vcs" = jj ]; then
+    fetch_remote jj git fetch --remote "$remote"
+  else
+    fetch_remote git fetch --quiet "$remote"
+  fi
+}
+
+# The checkout, made by the vcs the flow detected, at the path the caller chose:
+# nothing is read back out of a reply.
+#
+# git: `worktree add -b <branch> <path> <ref>` names the ref with the branch and
+# checks it out, and `worktree add <path> <branch>` attaches a branch that
+# already exists.
+#
+# jj: `workspace add --colocate --name <name> <path> -r <ref>` is one command for
+# both modes -- a second working copy of the same repo, registered under the
+# sanitized name a human sees rather than under the branch, whose working copy is
+# a fresh empty commit on top of the ref. Naming the branch is the step after it,
+# because only a create names one.
+#
+# The ref is sent only when there is one: an empty word would ask for a revision
+# nobody named, while the base checkout's HEAD is what starts the work when the
+# question named nothing.
 create_worktree() {
+  if [ "$vcs" = jj ]; then
+    if [ -n "$ref" ]; then
+      jj workspace add --colocate --name "$name" "$path" -r "$ref"
+    else
+      jj workspace add --colocate --name "$name" "$path"
+    fi
+    return
+  fi
   case $mode in
     create)
       if [ -n "$ref" ]; then
@@ -631,11 +672,6 @@ create_worktree() {
       fi
       ;;
     attach) git worktree add "$path" "$branch" ;;
-    *)
-      printf 'rex-config: %s is not create or attach; %s was not created\n' \
-        "$mode" "$branch" >&2
-      leave_shell
-      ;;
   esac
 }
 
@@ -646,7 +682,7 @@ create_worktree() {
 # from  as it is". The two words are chosen here rather than spelled inside the
 # printf, because a quote inside `${ref:-...}` is parsed as one by dash.
 if [ -n "$remote" ]; then
-  if ! fetch_remote; then
+  if ! fetch_base; then
     starts=$ref
     if [ -z "$starts" ]; then
       starts="the base checkout's HEAD"
@@ -656,15 +692,35 @@ if [ -n "$remote" ]; then
   fi
 fi
 
-# The create's status is captured before anything else runs: git has already
-# said why on this pane's stderr, and the line below says which step failed,
-# where, and that no agent starts.
+# The create's status is captured before anything else runs: the vcs has already
+# said why on this pane's stderr, and the line below says which step failed --
+# the command this vcs really has, not the other one's -- where, and that no
+# agent starts.
 create_worktree
 created=$?
 if [ "$created" -ne 0 ]; then
-  printf 'rex-config: could not create %s at %s (git worktree add exited %s); not starting %s\n' \
-    "$branch" "$path" "$created" "$what" >&2
+  printf 'rex-config: could not create %s at %s (%s exited %s); not starting %s\n' \
+    "$branch" "$path" "$create_step" "$created" "$what" >&2
   leave_shell
+fi
+
+# A jj workspace's working copy is a fresh empty commit on top of the ref, so
+# nothing in it carries the branch's name yet: `jj bookmark create <branch> -r @`
+# run inside the new workspace is what names it, on that commit. Only a create
+# names one -- an attach was given a branch that already exists.
+#
+# It runs in a subshell so this program stays in the tab's directory until the cd
+# below. A failure here is not a lost workspace: it is there, at the path, with
+# the ref in it, so the line says so and names the one command that finishes the
+# job.
+if [ "$vcs" = jj ] && [ "$mode" = create ]; then
+  ( cd -- "$path" && jj bookmark create "$branch" -r @ )
+  named=$?
+  if [ "$named" -ne 0 ]; then
+    printf 'rex-config: could not name %s in the workspace at %s (jj bookmark create exited %s); the workspace exists, so run "jj bookmark create %s -r @" there to finish the job; not starting %s\n' \
+      "$branch" "$path" "$named" "$branch" "$what" >&2
+    leave_shell
+  fi
 fi
 
 # `cd --` ends the options: a path that starts with a dash is a directory like
