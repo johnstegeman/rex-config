@@ -191,7 +191,7 @@ printf '%s\n' .env .worktrees/ .beads/ >"$seed/.gitignore"
 git -C "$seed" add . || exit 1
 git -C "$seed" -c user.name=t -c user.email=t@t commit -qm 'seed two: ignore rules' || exit 1
 git -C "$seed" push -q -u origin main || exit 1
-tip=$(git -C "$seed" rev-parse HEAD)
+tip=$(git -C "$seed" --no-optional-locks rev-parse HEAD)
 
 # The wrapper under test, built the way a clone is: from $tmp, into a directory
 # that does not exist yet.
@@ -215,8 +215,8 @@ fi
 ran=$((ran + 1))
 if [ ! -d "$tmp/w/.git" ]; then
   fail "the wrapper holds .git" "no $tmp/w/.git"
-elif [ "$(git -C "$tmp/w" rev-parse --is-bare-repository 2>&1)" != true ]; then
-  fail "the wrapper's .git is bare" "git says: $(git -C "$tmp/w" rev-parse --is-bare-repository 2>&1)"
+elif [ "$(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != true ]; then
+  fail "the wrapper's .git is bare" "git says: $(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)"
 fi
 ran=$((ran + 1))
 origin=$(git -C "$tmp/w" config --get remote.origin.url 2>/dev/null)
@@ -265,7 +265,7 @@ fi
 
 # 3. The history actually arrived, and it is the remote's.
 ran=$((ran + 1))
-main_head=$(git -C "$tmp/w/main" rev-parse HEAD 2>/dev/null)
+main_head=$(git -C "$tmp/w/main" --no-optional-locks rev-parse HEAD 2>/dev/null)
 if [ "$main_head" != "$tip" ]; then
   fail "main sits on the remote's tip" "main: $main_head, remote: $tip"
 fi
@@ -275,7 +275,7 @@ if [ ! -f "$tmp/w/main/README.md" ]; then
 fi
 # ... and main tracks origin/main, so a later pull has something to pull from.
 ran=$((ran + 1))
-upstream=$(git -C "$tmp/w/main" rev-parse --abbrev-ref 'main@{upstream}' 2>/dev/null)
+upstream=$(git -C "$tmp/w/main" --no-optional-locks rev-parse --abbrev-ref 'main@{upstream}' 2>/dev/null)
 if [ "$upstream" != 'origin/main' ]; then
   fail "main tracks origin/main" "upstream: [$upstream]"
 fi

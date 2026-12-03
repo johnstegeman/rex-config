@@ -1086,6 +1086,91 @@ do
   eq("that refusal claims nothing", ran(stub, "bd update"), false)
 end
 
+-- A name that is already a branch but checked out nowhere: the guard above knows
+-- only the checkouts beside main, so this one walks past it -- and a create of
+-- it dies inside the pane with git's own "a branch named 'feat/x1' already
+-- exists" and no remedy. So the flow asks git whether the name is already a
+-- branch, and an existing one is attached instead.
+do
+  local stub = project_stub()
+  stub.on_exec("rev-parse --verify",
+    { ok = true, code = 0, stdout = "abc1234\n", stderr = "" })
+  script(stub, answers())
+  local ok, result = pcall(in_memory, M.work_new, ctx(), {})
+  local command = request_of(stub, "session.new_window").layout.block.options.command
+
+  eq("a branch that exists still starts the work", ok, true)
+  eq("a branch that exists gets its tab", field(result, "created"), true)
+  eq("a branch that exists is attached, not created", command[11], "attach")
+  eq("an attach keeps the directory the name decides", command[10],
+    M.workspace_dir(MAIN, BRANCH))
+  eq("an attach is the same tab otherwise", command[5], BRANCH)
+
+  -- The probe is a read of git's, in the login shell, from the main checkout: a
+  -- colocated jj checkout's git must never take a lock to answer it.
+  local probe = exec_with(stub, "rev-parse --verify --quiet")
+  eq("the probe asks git about this branch's own ref", program(probe),
+    "git --no-optional-locks rev-parse --verify --quiet 'refs/heads/" .. BRANCH .. "'")
+  eq("the probe reads from the main checkout", probe.cwd, MAIN)
+end
+
+-- And a name nobody has is created, which is what the flow did before the probe
+-- existed: the same questions, the same tab, one word different.
+do
+  local stub = project_stub()
+  stub.on_exec("rev-parse --verify",
+    { ok = false, code = 1, stdout = "", stderr = "" })
+  script(stub, answers())
+  local ok = pcall(in_memory, M.work_new, ctx(), {})
+  eq("a branch nobody has still starts the work", ok, true)
+  eq("a branch nobody has is created",
+    request_of(stub, "session.new_window").layout.block.options.command[11], "create")
+end
+
+-- A probe that cannot run is neither a yes nor a no. A shell with no git on it
+-- answers 127 with nothing on stdout, and reading that as "the name is free"
+-- would create a branch git already has -- so it is read as "not taken" on
+-- purpose: the create then fails in the pane with git's own line about it,
+-- which says more than a guess made here.
+do
+  local stub = project_stub()
+  stub.on_exec("rev-parse --verify",
+    { ok = false, code = 127, stdout = "", stderr = "sh: git: not found\n" })
+  script(stub, answers())
+  local ok = pcall(in_memory, M.work_new, ctx(), {})
+  eq("a probe that cannot run still starts the work", ok, true)
+  eq("a probe that cannot run leaves the create in place",
+    request_of(stub, "session.new_window").layout.block.options.command[11], "create")
+end
+
+-- The jj twin: a bookmark that exists is attached too, and it is the bookmark
+-- the workspace starts from -- `jj workspace add -r <bookmark>` is what puts the
+-- existing work in the new workspace, and the bookmark step a create does is
+-- exactly the step an attach skips. Nothing is fetched for it: the bookmark is
+-- the local one the probe just found.
+do
+  local stub = project_stub()
+  stub.on_exec("workspace root", { ok = true, code = 0, stdout = MAIN .. "\n", stderr = "" })
+  stub.on_exec("jj bookmark list",
+    { ok = true, code = 0, stdout = BRANCH .. "\n", stderr = "" })
+  script(stub, answers())
+  local ok = pcall(in_memory, M.work_new, ctx(), {})
+  local command = request_of(stub, "session.new_window").layout.block.options.command
+
+  eq("a jj project starts the work", ok, true)
+  eq("a jj project's tab is a jj tab", command[6], "jj")
+  eq("an existing bookmark is attached, not created", command[11], "attach")
+  eq("the attach starts from the bookmark it attaches", command[8], BRANCH)
+  eq("the attach fetches nothing", command[9], "")
+
+  -- The probe is jj's own question, asked in the login shell where jj is:
+  -- a bookmark list of exactly this name, printing the name when it matches.
+  local probe = exec_with(stub, "jj bookmark list")
+  eq("the probe asks jj about this bookmark", program(probe),
+    "jj bookmark list '" .. BRANCH .. "' -T 'name ++ \"\\n\"'")
+  eq("the probe reads from the main checkout", probe.cwd, MAIN)
+end
+
 -- A session whose label merely starts with the project's name is not the
 -- project's session: the flow makes the right one.
 do

@@ -491,6 +491,27 @@ function M.worktree_name(name, taken)
   return wanted
 end
 
+-- Whether a probe's reply says the name it was asked about is already a branch.
+-- Whether a probe's reply says the name it was asked about is already a branch.
+-- Both probes answer a name that exists with something on stdout and a name
+-- nobody has with nothing there, and their exit codes say the opposite of each
+-- other for the same answer: `git rev-parse --verify --quiet` exits 1 when the
+-- ref is not there, while `jj bookmark list` exits 0 having printed nothing but
+-- a warning on stderr. So the answer is what came out on stdout, never the
+-- status.
+--
+-- A reply that is not there at all -- rex.exec could not start the shell -- and a
+-- reply that failed (a shell with no git answers 127) are neither a yes nor a no:
+-- both read as "not taken", so the caller creates, and a create that cannot work
+-- fails in the pane with the tool's own line about it, which is a better message
+-- than a guess made here.
+function M.name_taken(reply)
+  if type(reply) ~= "table" or reply.code ~= 0 then
+    return false
+  end
+  return tostring(reply.stdout or ""):match("%S") ~= nil
+end
+
 -- Where this host keeps what it remembers between launches, from the two
 -- variables that decide it: $XDG_STATE_HOME when it is absolute -- the spec says
 -- a relative one means unset -- and $HOME/.local/state otherwise. With neither
@@ -1373,6 +1394,30 @@ local function branch_problem(name, cwd)
   return nil
 end
 
+-- Whether this project already has the branch -- or, in a jj project, the
+-- bookmark -- under this name, which is what decides between a create and an
+-- attach: a git create of a name that exists fails with git's own words, and a
+-- jj create of a bookmark that exists fails in the one step after the workspace
+-- is already there. Both probes run in the login shell like every other driver
+-- here, because jj is on the shell's PATH and not on Rex's.
+--
+-- git's answer is `rev-parse --verify --quiet refs/heads/<branch>`: the only
+-- read of the two that has no side effect and no lock, so it carries
+-- --no-optional-locks like every other read in this module. jj's is
+-- `bookmark list <branch>`, which takes the name as a pattern kind of its own --
+-- a plain word matches exactly, never as a prefix -- and prints one line per
+-- bookmark it matched. Either reply is read by M.name_taken, whose three
+-- answers are pinned in test/pure_test.lua.
+local function branch_taken(vcs, branch, cwd)
+  if vcs == "jj" then
+    return M.name_taken(run_in_shell(
+      "jj bookmark list " .. quote(branch) .. " -T " .. quote('name ++ "\\n"'), cwd))
+  end
+  return M.name_taken(run_in_shell(
+    "git --no-optional-locks rev-parse --verify --quiet "
+      .. quote("refs/heads/" .. branch), cwd))
+end
+
 -- The state directory and file this host's environment names, which is where the
 -- last launch's agent is remembered: $XDG_STATE_HOME/rex-config/state, or
 -- ~/.local/state/rex-config/state. Which one is M.state_dir_for's question, asked
@@ -1381,6 +1426,15 @@ local function state_dir()
   local xdg = os and os.getenv and os.getenv("XDG_STATE_HOME")
   local home = os and os.getenv and os.getenv("HOME")
   return M.state_dir_for(xdg, home)
+end
+
+-- The one file in it, from the same two variables: the rule for where it lives
+-- is M.state_file_for's, asked here so that the read and the read-back of a
+-- memory cannot disagree about the path.
+local function state_file()
+  local xdg = os and os.getenv and os.getenv("XDG_STATE_HOME")
+  local home = os and os.getenv and os.getenv("HOME")
+  return M.state_file_for(xdg, home)
 end
 
 -- io is not there in every host Rex embeds (a sandboxed script has none of it),
@@ -1408,7 +1462,7 @@ local remembered_here = nil
 function M.remembered_agent(names)
   local name = remembered_here
   if name == nil then
-    local file = open_file(state_dir() .. "/state", "r")
+    local file = open_file(state_file(), "r")
     if file ~= nil then
       local text = file:read("*a") or ""
       file:close()
@@ -1442,7 +1496,7 @@ function M.remember_agent(name)
   if type(rex) == "table" and rex.exec ~= nil then
     pcall(rex.exec, { "mkdir", "-p", dir })
   end
-  local file = open_file(dir .. "/state", "w")
+  local file = open_file(state_file(), "w")
   if file == nil then
     return false
   end
@@ -1491,18 +1545,21 @@ local function attach_session(session_id)
   return windows
 end
 
--- The project's session, made when it is not there yet with one tab called
--- main in the main worktree: that is the convention the rest of the flow
--- assumes, so a project opened here for the first time starts out right.
-local function session_to_use(project, main)
+-- The project's session when it is already there, listed rather than made: nil
+-- means this project has none yet, and a second value says so when the list
+-- itself could not be read -- which is a refusal, not an empty answer.
+local function existing_session(project)
   local listed, list_reason = call("session.list")
   if listed == nil then
     return nil, "could not list Rex's sessions: " .. list_reason
   end
-  local found = M.session_for(listed.sessions, project)
-  if found ~= nil then
-    return found
-  end
+  return M.session_for(listed.sessions, project), nil
+end
+
+-- The project's session, made with one tab called main in the main worktree:
+-- that is the convention the rest of the flow assumes, so a project opened here
+-- for the first time starts out right.
+local function create_session(project, main)
   local created, create_reason = call("session.create", {
     label = project,
     initial_windows = {
@@ -1592,32 +1649,48 @@ end
 -- inside the tab. It runs in the project's root and its main checkout rather
 -- than anywhere the key was pressed, so the tab and every bd call are in the one
 -- directory the database is reachable from.
---
--- The order is the safety: the session is attached first, so a branch that
--- already has a tab returns that tab and nothing else happens; then the
--- checkout's name and directory are decided, which is where a name the project
--- already has is refused, before the claim and before the tab exist.
+-- The order is the safety, and it is three refusals before anything is made.
+-- The project's session is listed but not created, and if it is already there
+-- it is attached so a branch that already has a tab returns that tab and
+-- nothing else happens -- the repeat press, found first because its own
+-- checkout is one of the names the guard below reads. Then the checkout's name
+-- and directory are decided, which is where a name the project already has is
+-- refused, and then whether the name is already a branch, which is the one
+-- question that turns the tab's create into an attach. Only after all three is
+-- the session made (when the project had none), the bead claimed, and the tab
+-- made: a refused name leaves nothing behind.
 local function start_work(ctx, project, answers)
   local main, branch = project.main, answers.branch
 
-  local session, session_reason = session_to_use(project.name, main)
-  if session == nil then
+  local session, session_reason = existing_session(project.name)
+  if session_reason ~= nil then
     error(session_reason, 0)
   end
-  local windows, attach_reason = attach_session(session)
-  if windows == nil then
-    error("could not attach to the " .. project.name .. " session: " .. attach_reason, 0)
+
+  -- Attach, or the refusal that names what could not be reached. A session that
+  -- was already there is attached so its tabs can be read; a session this call
+  -- had to make is attached so the window further down can be made in it.
+  local function attached(session_id)
+    local windows, attach_reason = attach_session(session_id)
+    if windows == nil then
+      error("could not attach to the " .. project.name .. " session: " .. attach_reason, 0)
+    end
+    return windows
   end
 
   -- A second press for the same branch finds its tab here: one tab, one worktree
-  -- and one claim, whatever the questions were answered with.
-  local existing = M.find_tab(windows, branch)
-  if existing ~= nil then
-    local show_reason = show_session(ctx, session, existing)
-    if show_reason ~= nil then
-      error("could not show " .. branch .. ": " .. show_reason, 0)
+  -- and one claim, whatever the questions were answered with. This runs before
+  -- the name is judged below, because a name that is taken by this branch's own
+  -- checkout is exactly what a repeat press looks like.
+  if session ~= nil then
+    local existing = M.find_tab(attached(session), branch)
+    if existing ~= nil then
+      local show_reason = show_session(ctx, session, existing)
+      if show_reason ~= nil then
+        error("could not show " .. branch .. ": " .. show_reason, 0)
+      end
+      return { window_id = existing, created = false }
     end
-    return { window_id = existing, created = false }
   end
 
   -- The checkout's name and directory, decided here rather than with the
@@ -1641,8 +1714,46 @@ local function start_work(ctx, project, answers)
       .. " checkout whose main worktree is a directory of its own", 0)
   end
 
+  -- Whether this name is already a branch -- or a bookmark -- here, which is the
+  -- one thing that turns the tab's create into an attach. It is asked after the
+  -- guard above and not before it: a name whose directory is taken is a
+  -- directory problem, refused in this flow's own words, while a name that
+  -- exists only as a branch is a checkout waiting to be attached. Read from the
+  -- main checkout, so the branch is the one this project's repository has.
+  local taken = branch_taken(project.vcs, branch, main)
+
+  -- What the wrapper is told the ref and mode are. An attach starts from the
+  -- branch itself in a jj project, because there the ref is what the new
+  -- workspace's working copy sits on and the bookmark step a create does is
+  -- exactly the step an attach skips; git's attach names the branch on its own
+  -- (`git worktree add <path> <branch>`), so its ref and remote travel as the
+  -- base question answered them.
+  local ref, ref_remote = answers.base, answers.base_remote
+  if taken and project.vcs == "jj" then
+    ref, ref_remote = branch, nil
+  end
+
+  -- The project's session, made now if it had none. This is after the guard and
+  -- after the probe on purpose: a refused name leaves no session behind, where a
+  -- session made first would leave one holding a main tab for work that never
+  -- started. Attaching it is not optional -- a window is made in the session the
+  -- connection is attached to -- and a session made here has no tab to find, so
+  -- its view is not read.
+  if session == nil then
+    local made, made_reason = create_session(project.name, main)
+    if made == nil then
+      error(made_reason, 0)
+    end
+    session = made
+    attached(session)
+  end
+
   -- The bead is claimed before the tab exists, so an agent never starts on a
-  -- bead that is not its own: a claim that fails leaves nothing behind.
+  -- bead that is not its own. The claim comes after the attach above rather
+  -- than before it: an attach that fails is the app not talking at all, and a
+  -- bead already claimed for a tab nobody could make is a bead left in progress
+  -- with nothing working on it. A claim that fails, in turn, leaves nothing
+  -- behind but a session this project is meant to have anyway.
   local bead = answers.bead
   if type(bead) == "string" and bead ~= "" then
     local claim_reason = claim_bead(bead, main)
@@ -1669,9 +1780,9 @@ local function start_work(ctx, project, answers)
           vcs = project.vcs,
           name = name,
           path = path,
-          create = true,
-          base = answers.base,
-          base_remote = answers.base_remote,
+          create = not taken,
+          base = ref,
+          base_remote = ref_remote,
           agent = answers.agent,
           prompt = answers.prompt,
           blank = answers.blank,

@@ -254,6 +254,37 @@ do
   contains("the refusal sends the person to that checkout", same_why, "open that checkout")
 end
 
+-- Whether a name is already a branch, read from a probe's own reply. There are
+-- three answers -- it is there, it is not, and the probe could not run -- and
+-- the last is a create rather than an attach guessed at.
+do
+  -- git prints the commit `rev-parse --verify --quiet` resolved for a branch
+  -- that exists; jj prints the bookmark `bookmark list` matched. Either output
+  -- is the name, and the name is the answer.
+  eq("a branch git resolves is taken",
+    M.name_taken({ ok = true, code = 0, stdout = "abc1234\n", stderr = "" }), true)
+  eq("a bookmark jj lists is taken",
+    M.name_taken({ ok = true, code = 0, stdout = "feat/x\n", stderr = "" }), true)
+
+  -- And the two silences that mean "not taken", whose exit codes disagree: git
+  -- exits 1, jj exits 0 with a warning on stderr. Neither status is the answer,
+  -- so both read the same here.
+  eq("git's silent exit 1 is not taken",
+    M.name_taken({ ok = false, code = 1, stdout = "", stderr = "" }), false)
+  eq("jj's silent exit 0 is not taken",
+    M.name_taken({ ok = true, code = 0, stdout = "",
+      stderr = "Warning: No matching bookmarks for names: feat/x\n" }), false)
+  eq("an answer with no name in it is not taken",
+    M.name_taken({ ok = true, code = 0, stdout = "\n", stderr = "" }), false)
+
+  -- A probe that could not run answers neither yes nor no, so it is not a yes:
+  -- the flow creates, and a create that cannot work says so in the pane.
+  eq("a probe that could not start is not a yes", M.name_taken(nil), false)
+  eq("a shell with no git answers 127, which is not a yes",
+    M.name_taken({ ok = false, code = 127, stdout = "", stderr = "sh: git: not found\n" }),
+    false)
+end
+
 -- A branch with no bead to name it: a name and not a number, and one a test can
 -- repeat by handing in its own picker.
 eq("a random name is a feat branch of two words",

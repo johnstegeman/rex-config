@@ -40,6 +40,7 @@ function gclone --description "Clone an existing repo into the wrapper layout: b
   or return 1
 
   git remote set-head origin --auto
+  or return 1
 
   # a worktree to run bd bootstrap in. Bootstrap recovers the database from the
   # remote's refs/dolt/data and leaves it at the WRAPPER root (bd detects the
@@ -72,6 +73,7 @@ function gclone --description "Clone an existing repo into the wrapper layout: b
   or return 1
 
   git branch --set-upstream-to=origin/main main
+  or return 1
 
   rex window rename main
 end

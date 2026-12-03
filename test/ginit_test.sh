@@ -149,6 +149,75 @@ run_ginit() {
   status=$?
 }
 
+# probe_project DIR -> the flow's own answer about DIR, one `key<TAB>value` per
+# line in $tmp/answer. The plugin reaches every program through rex.exec, so the
+# stand-in here runs the argv for real -- git and jj themselves, in the directory
+# they were handed -- rather than a table pretending to be their reply. Stock
+# Lua's io.popen gives one stream and no exit status, so the status rides on
+# stdout's tail and stderr goes to a file.
+probe_project() {  # probe_project DIR
+  INIT=$PWD/init.lua PROBE_TMP="$tmp" lua - "$1" >"$tmp/answer" 2>"$tmp/answer-err" <<'LUA'
+local function quote(word)
+  return "'" .. tostring(word):gsub("'", "'\\''") .. "'"
+end
+
+local runs = 0
+rex = {
+  exec = function(argv, options)
+    runs = runs + 1
+    local errfile = os.getenv("PROBE_TMP") .. "/probe-" .. runs .. ".err"
+    local parts = {}
+    if type(options) == "table" and options.cwd ~= nil then
+      parts[#parts + 1] = "cd " .. quote(options.cwd) .. " &&"
+    end
+    for _, word in ipairs(argv) do parts[#parts + 1] = quote(word) end
+    local command = table.concat(parts, " ") .. " 2>" .. quote(errfile)
+      .. "; printf '\\nprobe exit %s\\n' $?"
+    local pipe = assert(io.popen(command, "r"))
+    local text = pipe:read("*a") or ""
+    pipe:close()
+    local stdout, code = text:match("^(.-)\nprobe exit (%d+)\n$")
+    if stdout == nil then
+      return nil, "the probe could not read its own exit status back"
+    end
+    local handle = io.open(errfile, "r")
+    local stderr = ""
+    if handle ~= nil then
+      stderr = handle:read("*a") or ""
+      handle:close()
+    end
+    os.remove(errfile)
+    return { ok = code == "0", code = tonumber(code), stdout = stdout, stderr = stderr }
+  end,
+}
+
+local M = dofile(os.getenv("INIT"))
+local project, why = M.project_for(arg[1])
+if project == nil then
+  io.write("error\t" .. tostring(why) .. "\n")
+  return
+end
+for _, key in ipairs({ "vcs", "root", "base", "main", "name" }) do
+  io.write(key .. "\t" .. tostring(project[key]) .. "\n")
+end
+io.write("workspace\t" .. tostring(M.workspace_dir(project.main, "feat/x")) .. "\n")
+LUA
+  probe_status=$?
+}
+
+# The probe's answer, read back by key.
+answer_field() {
+  awk -F'\t' -v key="$1" '$1 == key { print $2; exit }' "$tmp/answer"
+}
+
+# One assertion about the answer the flow gave about the wrapper.
+same() {  # same NAME GOT WANT
+  ran=$((ran + 1))
+  if [ "$2" != "$3" ]; then
+    fail "$1" "got $2, want $3"
+  fi
+}
+
 # A real, EMPTY remote: ginit's assumption, and gclone's opposite.
 remote=$tmp/remote.git
 git init -q --bare -b main "$remote" || exit 1
@@ -173,8 +242,8 @@ fi
 ran=$((ran + 1))
 if [ ! -d "$tmp/w/.git" ]; then
   fail "the wrapper holds .git" "no $tmp/w/.git"
-elif [ "$(git -C "$tmp/w" rev-parse --is-bare-repository 2>&1)" != true ]; then
-  fail "the wrapper's .git is bare" "git says: $(git -C "$tmp/w" rev-parse --is-bare-repository 2>&1)"
+elif [ "$(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != true ]; then
+  fail "the wrapper's .git is bare" "git says: $(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)"
 fi
 ran=$((ran + 1))
 origin=$(git -C "$tmp/w" config --get remote.origin.url 2>/dev/null)
@@ -225,7 +294,7 @@ fi
 #    "the seed was committed and pushed" is what a fresh clone gets, and it is
 #    read with git because this is the second opinion from the other side.
 ran=$((ran + 1))
-seed_files=$(git -C "$remote" ls-tree -r --name-only main 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')
+seed_files=$(git -C "$remote" --no-optional-locks ls-tree -r --name-only main 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')
 for want in README.md .gitignore; do
   ran=$((ran + 1))
   grep -Fq -- "$want " <<<"$seed_files" || {
@@ -242,7 +311,7 @@ fi
 # The ignore rules themselves: they are this commit's content, and a wrong
 # .gitignore means an ignored file (.env, a db) walks into a later commit.
 ran=$((ran + 1))
-seed_gitignore=$(git -C "$remote" show main:.gitignore 2>/dev/null)
+seed_gitignore=$(git -C "$remote" --no-optional-locks show main:.gitignore 2>/dev/null)
 if [ "$seed_gitignore" != $'.env\n.worktrees/\n.beads/' ]; then
   fail "the seed .gitignore is ginit's three entries" "[$seed_gitignore]"
 fi
@@ -250,13 +319,13 @@ fi
 # 4. The seed commit is main's tip, main tracks it, and the wrapper's HEAD is
 #    main -- so the flow's next create has a base to branch from.
 ran=$((ran + 1))
-seed_tip=$(git -C "$remote" rev-parse main 2>/dev/null)
-main_head=$(git -C "$tmp/w/main" rev-parse HEAD 2>/dev/null)
+seed_tip=$(git -C "$remote" --no-optional-locks rev-parse main 2>/dev/null)
+main_head=$(git -C "$tmp/w/main" --no-optional-locks rev-parse HEAD 2>/dev/null)
 if [ "$main_head" != "$seed_tip" ]; then
   fail "main sits on the seed commit" "main: $main_head, remote main: $seed_tip"
 fi
 ran=$((ran + 1))
-upstream=$(git -C "$tmp/w/main" rev-parse --abbrev-ref 'main@{upstream}' 2>/dev/null)
+upstream=$(git -C "$tmp/w/main" --no-optional-locks rev-parse --abbrev-ref 'main@{upstream}' 2>/dev/null)
 if [ "$upstream" != 'origin/main' ]; then
   fail "main tracks origin/main" "upstream: [$upstream]"
 fi
@@ -340,6 +409,26 @@ jj_dir=$(find "$tmp/w" -maxdepth 3 -name .jj -print -quit 2>/dev/null)
 if [ -n "$jj_dir" ]; then
   fail "a create in the wrapper leaves no .jj behind" "found $jj_dir"
 fi
+
+# ... and project_for, run for real over the directory ginit built, answers the
+# shape the rest of the flow reads: which VCS this is, where its base and main
+# checkout are, what it is called, and where a new checkout goes. This is the
+# assertion that keeps the recipe and the flow from disagreeing -- a change to
+# ginit that still passes the argv assertions above reddens here.
+probe_project "$tmp/w"
+ran=$((ran + 1))
+if [ "$probe_status" -ne 0 ]; then
+  fail "project_for answers for the ginit wrapper" "lua exited $probe_status: $(sed -n 1p "$tmp/answer-err")"
+elif [ -n "$(answer_field error)" ]; then
+  fail "project_for answers for the ginit wrapper" "$(answer_field error)"
+fi
+same "the ginit wrapper is a git project" "$(answer_field vcs)" git
+same "the ginit wrapper's base is the wrapper" "$(answer_field base)" "$tmp/w"
+same "the ginit wrapper's main is <wrapper>/main" "$(answer_field main)" "$tmp/w/main"
+same "the ginit wrapper is named after its directory" \
+  "$(answer_field name)" "$(basename "$tmp/w")"
+same "a new directory in the ginit wrapper is a sibling of main" \
+  "$(answer_field workspace)" "$tmp/w/feat-x"
 
 # 9. The two refusals. The first is the usage line; the second is the nest guard,
 #    and it matters more here than anywhere: bd init ADOPTS a parent database

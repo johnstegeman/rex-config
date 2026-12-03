@@ -187,7 +187,8 @@ So the flow carries one more value, derived from `base` with no extra probe:
 
 | base | main checkout | a new directory |
 |---|---|---|
-| a working tree (plain repo, linked worktree, jj checkout) | `base` | `dirname(base)/<sanitized>` |
+| a working tree with no checkout named `main` under it (plain repo, linked worktree, a jj checkout) | `base` | `dirname(base)/<sanitized>` |
+| a working tree that holds a checkout named `main` — the colocated jj wrapper `jinit` and `jclone` build, whose `default` workspace sits at the root | `<base>/main` | `<base>/<sanitized>` |
 | a bare wrapper | `<base>/main`, whether or not it exists yet | `<base>/<sanitized>` |
 
 The `bare` line in the listing detection already ran is what decides. Repo-level work — the `bd`
@@ -228,7 +229,7 @@ Three things in the jj column are deliberate and must not be read as drift from 
 | `init.lua` `M.main_worktree` (~55) | parses worktrunk schema 2 and schema 1 | deleted: `base` comes from the detection answer |
 | `init.lua` `switch_takes_path` (~946) | probes `wt switch --help` for the experimental `--path` | deleted |
 | `init.lua` tab wrapper (~457–520) | `git fetch` + `wt switch --create --base --path`, then `jq` the reply for the path | `git fetch` + `git worktree add -b` (git) / `jj git fetch --remote` + `jj workspace add --colocate` (jj); the path is passed in, so no reply is parsed |
-| worktree question (~1373) | blank = worktrunk's `worktree-path` template | blank = the sanitized branch; `../<dir>` is always passed |
+| worktree question (~1373) | blank = worktrunk's `worktree-path` template | blank = the sanitized branch; the absolute sibling of the main checkout is always passed |
 | `init.lua` `branch_problem` (~925) | `git check-ref-format --branch` | argv gains `--no-optional-locks`; the validation itself is unchanged — verified in a colocated jj checkout |
 | `new-work.sh` bases (~178–260) | `git for-each-ref` + `origin/HEAD`; a `base = false` row meaning "worktrunk's default" | git: unchanged minus that row; jj: `jj bookmark list --all-remotes -T 'json(self)'` |
 | preflight / requirements | `wt` ≥ 0.82, `jq`, `bd`, agent | `jj` ≥ 0.47 for a jj project, git ≥ 2.28, `bd`, agent; `jq` only for bead rows |

@@ -202,9 +202,12 @@ looked up through your shell):
   `jj workspace add --colocate`. A jj that is not installed is a loud error
   naming this floor, rather than a directory read as a plain git
   repository.
-- **git 2.42 or newer**, for a git project and for the recipes below. The flow's
-  own commands need only 2.28; the number is 2.42 because `ginit` seeds its
-  first commit with `git worktree add --orphan`, which arrived in 2.42.
+- **git 2.28 or newer**, for a git project and for the recipes below: that is
+  the oldest git the flow's own commands run on (`worktree list --porcelain`,
+  `worktree add -b`, `rev-parse --verify`). One recipe asks for more: `ginit`
+  seeds its first commit with `git worktree add --orphan`, which arrived in
+  **git 2.42** — so a machine on 2.30 can run the flow and every recipe but
+  `ginit`, and `ginit` is the one thing that says so.
 - **bd**, for `bd ready` and for claiming the picked bead.
 - **your agent** — default `pi`; anything that takes a prompt argument works.
 - **jq**, only where the bead rows are parsed: `new-work.sh beads` reads
@@ -363,8 +366,10 @@ the branch name exactly as it was answered (`bug/58h`).
 - The main checkout is never a target: every tab is created in the project's
   session with the main checkout as its starting directory, and `bd` is always
   run there, which is where the database is reachable.
-- Every branch this flow starts is a new one. There is no "switch to a branch
-  that already exists" answer.
+- The branch question names a branch; there is no list of existing ones to
+  switch to. A name nobody has is created from the base, and a name that
+  already exists as a branch is attached — the tab gets the existing branch's
+  checkout beside `main`, never a second branch of the same name.
 - Pressing the key twice for the same branch selects the tab that is already
   there. One tab, one checkout, one claim.
 
