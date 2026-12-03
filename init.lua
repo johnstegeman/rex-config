@@ -493,29 +493,30 @@ M.options = {
 
 -- The program the new tab runs, as POSIX sh (the tab gets it through
 -- `sh -c`, see new_tab_argv below for the parameters). It exists because the
--- pane has to outlive the agent: switch the worktree, run the agent in it, then
--- leave a login shell there, so worktrunk's hook output and the agent's last
--- lines stay readable above a prompt that works. Exiting that shell closes the
--- tab.
+-- pane has to outlive the agent: make the checkout, run the agent in it, then
+-- leave a login shell there, so the create's output and the agent's last lines
+-- stay readable above a prompt that works. Exiting that shell closes the tab.
 --
 -- Every value the flow knows arrives as a positional parameter, so no branch,
--- base, path, agent name or prompt is ever written into this text: a branch
--- with a slash, a prompt with quotes and an agent name with a space each stay
--- one argument, because the shell hands them over as they were. Nothing here is
--- bash -- it runs on whatever `sh` the machine has.
+-- ref, remote, path, agent name or prompt is ever written into this text: a
+-- branch with a slash, a prompt with quotes and an agent name with a space each
+-- stay one argument, because the shell hands them over as they were. Nothing
+-- here is bash -- it runs on whatever `sh` the machine has.
 M.new_tab_script = [==[
-# $1 = branch, $2 = base (empty when there is none), $3 = the remote the base
-# lives on (empty when there is nothing to fetch), $4 = the worktree's directory
-# (empty when worktrunk's own template should name it), then the agent and the
-# arguments it is started with, the prompt last. An empty agent is an answer --
-# the agent question's "(none)" -- and the pane then goes straight to a login
-# shell, with the prompt said out loud instead of dropped.
+# $1 = branch, $2 = git or jj, $3 = the sanitized directory name (the jj
+# workspace's name), $4 = the ref the branch starts from -- empty when the base
+# checkout's HEAD is meant -- $5 = the remote that ref lives on (empty when there
+# is nothing to fetch), $6 = the directory the checkout is made at or attached
+# into, $7 = create or attach, then the agent and the arguments it is started
+# with, the prompt last. An empty agent is an answer -- the agent question's
+# "(none)" -- and the pane then goes straight to a login shell, with the prompt
+# said out loud instead of dropped.
 
-# A login shell is this program's last act, and every path below ends here: it
-# is what keeps the pane alive once the agent is gone, with the output above it
-# still readable, and exiting it is what closes the tab. A $SHELL naming a
-# program that is not installed would leave the pane dead with exit 127, so the
-# plain sh is the fallback.
+# A login shell is this program's last act, and every path below ends here: it is
+# what keeps the pane alive once the agent is gone, with the output above it still
+# readable, and exiting it is what closes the tab. A $SHELL naming a program that
+# is not installed would leave the pane dead with exit 127, so the plain sh is the
+# fallback.
 leave_shell() {
   if [ -n "${SHELL:-}" ] && command -v "$SHELL" >/dev/null 2>&1; then
     exec "$SHELL" -l
@@ -523,38 +524,81 @@ leave_shell() {
   exec /bin/sh -l
 }
 
-# The four parameters come before the agent, and `shift 4` on a short list is
-# fatal in a non-interactive shell -- dash exits outright -- which would leave
+# Seven values come before the agent, and a `shift` past the end of a short list
+# is fatal in a non-interactive shell -- dash exits outright -- which would leave
 # the pane with nothing in it. So a broken caller is answered with a shell too,
-# and the message names all four.
-if [ "$#" -lt 4 ]; then
-  printf 'rex-config: the tab needs branch, base, remote and worktree\n' >&2
+# and the message names all eight words the tab is built from.
+if [ "$#" -lt 8 ]; then
+  printf 'rex-config: the tab needs branch, vcs, name, ref, remote, path, mode and agent\n' >&2
   leave_shell
 fi
 
 branch=$1
-base=$2
-remote=$3
-worktree=$4
-shift 4
+vcs=$2
+# The sanitized directory name. Nothing in the git path below needs it; it is
+# here because a jj workspace is registered under the name a human sees, and the
+# wrapper must never re-derive it from the branch.
+name=$3
+ref=$4
+remote=$5
+path=$6
+mode=$7
+# The agent is $1 from here on, with its own arguments behind it and the prompt
+# last -- which is what the run at the bottom execs.
+shift 7
 
-# A fetch in a pane nobody can type into must never stop on a credential
-# prompt: it would hang there invisibly. So git's terminal prompt is turned off
-# before the fetch below and before worktrunk, whose hooks run git too.
+# A fetch in a pane nobody can type into must never stop on a credential prompt:
+# it would hang there invisibly. So git's terminal prompt is turned off before
+# anything below can reach the network.
 export GIT_TERMINAL_PROMPT=0
 
 # Named once so the messages below can name what is not started even when no
 # agent was asked for: "not starting " is not a sentence. ${1-} rather than $1
-# because a caller that sent the four parameters and nothing else leaves it
-# unset, and `nounset` would end this wrapper before it could open a shell.
-agent=${1-}
+# because a caller that sent the eight values with an empty last one leaves this
+# an empty word rather than an unset one, and `nounset` would end this wrapper
+# before it could open a shell.
+# The agent word, which may be empty: the agent question's "(none)" is an answer,
+# and the pane then goes straight to the shell. The guard above is what makes it
+# safe to read here -- the word may be empty, but it is always there.
+agent=$1
+# Named once so the messages below can name what is not started even when no
+# agent was asked for: "not starting " is not a sentence.
 what=${agent:-an agent}
 
-# A base that lives on a remote is fetched before the switch, so a new branch
-# starts from what the remote has now rather than from whatever this machine
-# saw last. The remote is the question's answer and is never derived from the
-# ref's shape; an empty one means the base is local, so there is nothing to
-# fetch.
+# The directory is the caller's, decided before anything was created, so nothing
+# is read back out of a tool's reply. Both ways it can be wrong are refused here,
+# before anything is created: an empty one leaves nothing to make, and one that
+# already exists is a stale directory or a name that is taken, where creating on
+# top of it would put the agent in work nobody named.
+if [ -z "$path" ]; then
+  printf 'rex-config: %s was not created: the tab was given no directory for it; not starting %s\n' \
+    "$branch" "$what" >&2
+  leave_shell
+fi
+if [ -e "$path" ]; then
+  printf 'rex-config: %s already exists, so %s was not created there; not starting %s\n' \
+    "$path" "$branch" "$what" >&2
+  leave_shell
+fi
+
+# Only git makes a checkout here. Everything below mutates VCS state, and in a jj
+# checkout that is jj's to do: `git fetch` and `git worktree add` there are the
+# corruption this flow exists to avoid. So a vcs this wrapper cannot create is
+# refused by name before any of the steps below runs, rather than served by
+# git's.
+case $vcs in
+  git) ;;
+  *)
+    printf 'rex-config: %s was not created at %s: creating a %s checkout is not in this tab yet; not starting %s\n' \
+      "$branch" "$path" "$vcs" "$what" >&2
+    leave_shell
+    ;;
+esac
+
+# A ref that lives on a remote is fetched before the create, so a new branch
+# starts from what the remote has now rather than from whatever this machine saw
+# last. The remote is the question's answer and is never derived from the ref's
+# shape; an empty one means the ref is local, so there is nothing to fetch.
 #
 # The fetch is bounded by timeout or gtimeout when the machine has one, and by
 # nothing otherwise: the exported guard is what really prevents the invisible
@@ -563,7 +607,7 @@ what=${agent:-an agent}
 #
 # git's own last words are dropped: the line below says what failed and what
 # happens next, and a failed fetch is not the reason to fill the pane.
-fetch_base() {
+fetch_remote() {
   if command -v timeout >/dev/null 2>&1; then
     timeout 30 git fetch --quiet "$remote" </dev/null >/dev/null 2>&1
   elif command -v gtimeout >/dev/null 2>&1; then
@@ -573,63 +617,49 @@ fetch_base() {
   fi
 }
 
-# worktrunk owns the switch: --create makes the branch and its worktree, --base
-# says what the branch starts from, --path puts the worktree where the person
-# named, and --no-cd leaves this shell where it is, so the worktree's path is
-# read from the JSON reply rather than arrived at by changing directory. Either
-# way the project's hooks run here, and their output belongs on this pane.
-#
-# --base and --path are only sent when there is something to send: an empty base
-# means worktrunk chooses, and an empty path means its own worktree-path
-# template does -- an empty word for either would be a value nobody gave.
-switch_worktree() {
-  set -- --create "$branch"
-  if [ -n "$base" ]; then
-    set -- "$@" --base "$base"
+# The checkout, made by git: `worktree add -b <branch> <path> <ref>` names the
+# ref with the branch and checks it out, and `worktree add <path> <branch>`
+# attaches a branch that already exists. The path is the caller's, so git's reply
+# is not read at all, and the ref is sent only when there is one -- an empty word
+# would ask git for a revision nobody named, while the base checkout's HEAD is
+# what a branch starts from when the question named nothing.
+create_worktree() {
+  if [ "$mode" = create ]; then
+    if [ -n "$ref" ]; then
+      git worktree add -b "$branch" "$path" "$ref"
+    else
+      git worktree add -b "$branch" "$path"
+    fi
+  else
+    git worktree add "$path" "$branch"
   fi
-  if [ -n "$worktree" ]; then
-    set -- "$@" --path "$worktree"
-  fi
-  set -- "$@" --no-cd --format=json
-  wt switch "$@"
 }
 
 # A fetch that fails does not cost the work: one line says the ref is as it was,
-# and the switch below runs from it anyway. The failure line names the base, so
-# a remote sent without one is not fetched at all: there would be no ref to name
-# and nothing the branch could start from.
-if [ -n "$base" ] && [ -n "$remote" ]; then
-  if ! fetch_base; then
+# and the create below runs from it anyway. A create with no ref of its own
+# starts from the base checkout's HEAD, so that is the name the line gives the
+# ref it could not freshen -- never an empty slot, which would read "starts
+# from  as it is". The two words are chosen here rather than spelled inside the
+# printf, because a quote inside `${ref:-...}` is parsed as one by dash.
+if [ -n "$remote" ]; then
+  if ! fetch_remote; then
+    starts=$ref
+    if [ -z "$starts" ]; then
+      starts="the base checkout's HEAD"
+    fi
     printf 'rex-config: could not fetch %s; %s starts from %s as it is\n' \
-      "$remote" "$branch" "$base" >&2
+      "$remote" "$branch" "$starts" >&2
   fi
 fi
 
-listing=$(switch_worktree)
-# The assignment's status is the switch's own, captured before anything else
-# runs: a worktrunk that failed has already said why, on this pane's stderr.
-switched=$?
-
-# The worktree the switch chose, and nothing else: the agent must never start in
-# the wrong directory, so a path that cannot be read -- the switch failed, jq is
-# missing, the reply carries none -- means the agent is not started at all.
-path=
-if [ "$switched" -eq 0 ]; then
-  path=$(printf '%s\n' "$listing" | jq -r '.path // empty')
-fi
-
-if [ -z "$path" ]; then
-  # Two steps can leave no path: a switch that failed, whose own message is already
-  # on this pane, or a switch that worked and a reply whose path cannot be read
-  # (jq missing, or no path in it). Naming the step that went wrong is the point of
-  # the line, so neither case says "no path (exit 0)".
-  if [ "$switched" -eq 0 ]; then
-    printf 'rex-config: could not read the worktree path of %s from the switch reply (jq missing, or no path in it); not starting %s\n' \
-      "$branch" "$what" >&2
-  else
-    printf 'rex-config: wt switch %s failed (exit %s); not starting %s\n' \
-      "$branch" "$switched" "$what" >&2
-  fi
+# The create's status is captured before anything else runs: git has already
+# said why on this pane's stderr, and the line below says which step failed,
+# where, and that no agent starts.
+create_worktree
+created=$?
+if [ "$created" -ne 0 ]; then
+  printf 'rex-config: could not create %s at %s (git worktree add exited %s); not starting %s\n' \
+    "$branch" "$path" "$created" "$what" >&2
   leave_shell
 fi
 
@@ -640,9 +670,9 @@ cd -- "$path" || {
   leave_shell
 }
 
-# No agent was asked for: the pane is the worktree and a login shell. The prompt
-# is the last parameter -- whatever else came with it belonged to an agent that
-# is not running -- and it has nowhere to go now, so it is printed above the
+# No agent was asked for: the pane is the new directory and a login shell. The
+# prompt is the last parameter -- whatever else came with it belonged to an agent
+# that is not running -- and it has nowhere to go now, so it is printed above the
 # shell rather than disappearing with the question that collected it.
 if [ -z "$agent" ]; then
   prompt=
@@ -661,8 +691,8 @@ fi
 # the dead pane all over again. The wrapper therefore ignores INT for exactly
 # the length of the agent's run, and the agent gets the default disposition
 # back in its own child. Outside this, INT is left alone: interrupting the
-# fetch above or the switch itself (a hook approval prompt, say) still stops the
-# wrapper as it did -- neither sits inside the window this trap opens.
+# fetch above or the create itself still stops the wrapper as it did -- neither
+# sits inside the window this trap opens.
 trap '' INT
 ( trap - INT; exec "$@" )
 trap - INT
@@ -672,15 +702,17 @@ leave_shell
 -- The command the new tab runs: that wrapper, with everything it needs as a
 -- parameter --
 --
---   sh -c SCRIPT sh <branch> <base> <remote> <worktree> <agent> [agent_args...] <prompt>
+--   sh -c SCRIPT sh <branch> <vcs> <name> <ref> <remote> <path> <mode> <agent>
+--                    [agent_args...] [prompt]
 --
--- because a parameter is the one way a branch, a base, a remote, a path, a
+-- because a parameter is the one way a branch, a ref, a remote, a path, a
 -- prompt or an agent name reaches a shell without the shell parsing it as text.
 -- The prompt is the one the person typed or accepted, or -- when they never
 -- answered -- the configured template. An empty agent is the agent question's
 -- "(none)": the wrapper starts nothing and hands the pane to a login shell. An
--- empty base is "no --base at all", an empty remote is "nothing to fetch", and
--- an empty worktree is worktrunk's own worktree-path template.
+-- empty ref is "the base checkout's HEAD", an empty remote is "nothing to
+-- fetch", and the mode is what the flow decided once it knew whether the name
+-- was taken.
 --
 -- The prompt is not always there: a blank answer -- or a template that renders
 -- to nothing -- sends no prompt parameter at all, so the argv ends after the
@@ -690,6 +722,23 @@ function M.new_tab_argv(project, args)
   args = args or {}
   assert(type(args.branch) == "string" and args.branch ~= "",
     "new_tab_argv: a branch is required")
+  -- The VCS is decided before the tab is made, and the wrapper dispatches on
+  -- it: a value it does not know is refused in the pane, so a caller that
+  -- invents a third name is refused here, where the message can still say which
+  -- argument is wrong.
+  assert(args.vcs == "git" or args.vcs == "jj",
+    "new_tab_argv: vcs is git or jj")
+  -- The sanitized directory name: what a human sees, and the name a jj
+  -- workspace is registered under. The wrapper never re-implements the
+  -- sanitize rule, so an empty name is a caller bug rather than a value to
+  -- invent here.
+  assert(type(args.name) == "string" and args.name ~= "",
+    "new_tab_argv: a name is required")
+  -- The directory the checkout is made at, decided before it is made -- nothing
+  -- is read back out of a tool's reply. An empty path would leave the wrapper
+  -- with nothing to create, so it is refused here rather than in the pane.
+  assert(type(args.path) == "string" and args.path ~= "",
+    "new_tab_argv: a path is required")
   -- The configured default is a program that has to exist: nobody may set an
   -- empty agent in a configuration file and quietly get no agent at all. An
   -- answer may say none, and that is the only way to say it.
@@ -722,33 +771,25 @@ function M.new_tab_argv(project, args)
     end
   end
 
-  -- The base a new branch starts from, and the remote that base lives on. The
-  -- base question resolves both -- no ref is read here -- so this only carries
-  -- the answer, and the base is three-valued: a string is the ref to create
-  -- from, false is the question's "let worktrunk choose" (and travels as the
-  -- empty parameter, worktrunk's own default), and absent means the question
-  -- was never asked -- a hand-run `rex do` -- so the configured base is the
-  -- fallback.
-  local base = ""
+  -- The ref a new branch starts from, and the remote that ref lives on. The base
+  -- question resolves both -- no ref is read here -- so this only carries the
+  -- answer: a string is the ref, and an empty parameter is the base checkout's
+  -- HEAD.
+  local ref = ""
   if type(args.base) == "string" then
-    base = args.base
-  elseif args.base == nil and type(M.options.base) == "string" then
-    base = M.options.base
+    ref = args.base
   end
-  -- The remote rides beside the base and is sent only when the question found
-  -- the base on one: an empty parameter is nothing to fetch, which is what keeps
-  -- a local base from costing a `git fetch` in the tab.
+  -- The remote rides beside the ref and is sent only when the question found the
+  -- ref on one: an empty parameter is nothing to fetch, which is what keeps a
+  -- local ref from costing a `git fetch` in the tab.
   local remote = ""
   if type(args.base_remote) == "string" then
     remote = args.base_remote
   end
-  -- A worktree name is a directory name, and the tab runs in the main worktree,
-  -- so `../<name>` is its sibling -- which is what worktrunk's own template
-  -- builds. An empty name is "no --path word at all".
-  local worktree = ""
-  if type(args.worktree) == "string" and args.worktree ~= "" then
-    worktree = "../" .. args.worktree
-  end
+  -- What the create is: a branch nobody has made yet is created from the ref,
+  -- and a name that is already taken is attached instead. The flow decides which
+  -- when it finds the name, so this carries the decision rather than making one.
+  local mode = args.create == true and "create" or "attach"
 
   local argv = {
     "sh", "-c", M.new_tab_script,
@@ -756,9 +797,12 @@ function M.new_tab_argv(project, args)
     -- branch in $1 rather than the program's own name.
     "sh",
     args.branch,
-    base,
+    args.vcs,
+    args.name,
+    ref,
     remote,
-    worktree,
+    args.path,
+    mode,
     agent,
   }
   -- An agent's arguments are the agent's, so they travel only when one starts.
