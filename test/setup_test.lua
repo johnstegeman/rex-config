@@ -190,18 +190,70 @@ end
 local rex_stub = fresh_rex()
 local M = dofile(here .. "/../init.lua")
 
--- A stub that answers the way a worktrunk project with a beads database does,
--- so each refusal test only has to break the one thing it is about.
-local function project_stub()
+-- What `git worktree list --porcelain` prints for the wrapper this flow is built
+-- for: the bare repository at the wrapper root first, then the checkouts beside
+-- it. This repository's own shape, and the one where the base and the probed
+-- checkout are two different directories.
+local WRAPPER_LISTING = "worktree /x/pmm-iris\nbare\n\n"
+  .. "worktree /x/pmm-iris/main\nHEAD abc\nbranch refs/heads/main\n"
+
+-- The commands detection runs, exactly as the module spells them. Every driver
+-- in it goes through the login shell, where the user's tools are, so a reply is
+-- filed under the whole command line rather than under a program name -- and
+-- these four git reads and the jj pair are the ones the assertions count.
+local JJ_PROBE = "jj workspace root"
+local JJ_CONVERT = "jj git colocation enable"
+local GIT_TOPLEVEL = "git --no-optional-locks rev-parse --show-toplevel"
+local GIT_LISTING = "git --no-optional-locks worktree list --porcelain"
+local GIT_COMMON =
+  "git --no-optional-locks rev-parse --path-format=absolute --git-common-dir"
+
+-- A stub that answers the way a project this flow can use does, so each refusal
+-- test only has to break the one thing it is about.
+--
+-- The options are the one answer a test wants to change: `jj` is what the jj
+-- probe says, `uncolocated` makes git blind to the repository until the
+-- conversion has run, `convert` is what that conversion answers, and `toplevel`,
+-- `listing` and `common` are the three git reads.
+local function project_stub(options)
+  options = options or {}
   local stub = fresh_rex()
-  stub.exec_replies.git = { ok = true, code = 0, stdout = "/x/pmm-iris/.git\n", stderr = "" }
-  stub.exec_replies["wt list --format=json"] = { ok = true, code = 0, stdout = "wt list", stderr = "" }
-  stub.json_replies["wt list"] = {
-    items = {
-      { worktree = { path = "/x/pmm-iris/main", main = true } },
-      { worktree = { path = "/x/pmm-iris/bug-1", main = false } },
-    },
-  }
+  local converted = false
+
+  stub.exec_replies[JJ_CONVERT] = function()
+    if options.convert ~= nil then return options.convert end
+    converted = true
+    return { ok = true, code = 0,
+      stdout = "Workspace successfully converted into a colocated Jujutsu/Git workspace.\n",
+      stderr = "" }
+  end
+
+  -- jj runs and says no, which is what a plain git checkout looks like from here:
+  -- a jj the login shell cannot find exits 127, which is a refusal naming the
+  -- floor, so a stub that could not start would be testing that path instead.
+  stub.exec_replies[JJ_PROBE] = function()
+    if options.jj ~= nil then return options.jj end
+    return { ok = false, code = 1, stdout = "",
+      stderr = "Error: The repository does not exist: /x/pmm-iris/main\n" }
+  end
+
+  stub.exec_replies[GIT_TOPLEVEL] = function()
+    if options.toplevel ~= nil then return options.toplevel end
+    if options.uncolocated and not converted then
+      return { ok = false, code = 128, stdout = "",
+        stderr = "fatal: not a git repository (or any of the parent directories): .git\n" }
+    end
+    return { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" }
+  end
+  stub.exec_replies[GIT_LISTING] = function()
+    if options.listing ~= nil then return options.listing end
+    return { ok = true, code = 0, stdout = WRAPPER_LISTING, stderr = "" }
+  end
+  stub.exec_replies[GIT_COMMON] = function()
+    if options.common ~= nil then return options.common end
+    return { ok = true, code = 0, stdout = "/x/pmm-iris/.git\n", stderr = "" }
+  end
+
   stub.exec_replies["bd ready --json"] = { ok = true, code = 0, stdout = "[]", stderr = "" }
   stub.process_reply = {
     foreground = { name = "pi", cwd = "/x/pmm-iris/main" },
@@ -235,6 +287,40 @@ local function call_for(stub, name)
   for _, call in ipairs(stub.exec_calls) do
     if program(call) == name then return call end
   end
+end
+
+-- Every exec call that ran COMMAND, in the order the module made them. Every
+-- driver in this module goes through the login shell, so a command is the whole
+-- line the shell was handed: which read is which, and how often it ran, is what
+-- these assertions are about.
+local function calls_for(stub, command)
+  local found = {}
+  for _, call in ipairs(stub.exec_calls) do
+    if program(call) == command then found[#found + 1] = call end
+  end
+  return found
+end
+
+-- The first call that ran COMMAND. An empty table rather than nil, so a command
+-- that never ran is a named FAIL and not a Lua error.
+local function call_with(stub, command)
+  return calls_for(stub, command)[1] or {}
+end
+
+-- How many times COMMAND ran, for the assertions about a command that runs once
+-- and never again.
+local function times(stub, command)
+  return #calls_for(stub, command)
+end
+
+-- How many of the module's commands ask git anything, whatever they ask: the
+-- count is what pins "three reads" when the reads themselves are pinned below.
+local function git_reads(stub)
+  local count = 0
+  for _, call in ipairs(stub.exec_calls) do
+    if tostring(program(call)):find("^git ") ~= nil then count = count + 1 end
+  end
+  return count
 end
 
 -- setup() -------------------------------------------------------------------
@@ -309,93 +395,204 @@ eq("a table with one bad value is refused", ok_mixed, false)
 contains("a table with one bad value names the option", mixed_message, "agent_args")
 eq("a table with one bad value applies none of it", M.options, options_before)
 
--- The login shell -------------------------------------------------------
---
--- Rex runs an action with its own PATH, which has no mise or Homebrew installs
--- on it, so wt and bd -- the tools the design puts on the login shell's PATH --
--- are asked for through SHELL, in place of Rex's PATH.
-
-local stub = fresh_rex()
-stub.exec_replies.git = { ok = false, code = 128, stdout = "", stderr = "fatal: not a git repository\n" }
-M.project_for("/tmp")
-eq("git runs as given, with no shell in the way", call_for(stub, "git").argv,
-  { "git", "-C", "/tmp", "rev-parse", "--path-format=absolute", "--git-common-dir" })
-
-stub = project_stub()
-stub.exec_replies["wt list --format=json"] = nil
-M.project_for("/x/pmm-iris/main")
-eq("wt is run in the login shell", call_for(stub, "wt list --format=json").argv,
-  { shell(), "-lc", "wt list --format=json" })
-eq("wt still runs in the project root", call_for(stub, "wt list --format=json").cwd, "/x/pmm-iris")
-
 -- project_for() -------------------------------------------------------------
 
-stub = fresh_rex()
-stub.exec_replies.git = { ok = false, code = 128, stdout = "",
-  stderr = "fatal: not a git repository (or any of the parent directories): .git\n" }
-local project, message = M.project_for("/tmp")
-eq("not a repository returns nil", project, nil)
-eq("not a repository message", message, "not a git repository: /tmp")
-eq("git is asked for the absolute common dir", call_for(stub, "git").argv,
-  { "git", "-C", "/tmp", "rev-parse", "--path-format=absolute", "--git-common-dir" })
+-- The two probes and the two git reads after them all go through the login
+-- shell, because that is where the user's tools are: Rex hands an action a
+-- minimal PATH that knows neither mise nor Homebrew, and jj is not on it at all.
+-- So the whole command line is what is asserted, and the directory travels as the
+-- process's own.
+local stub = project_stub()
+local project, message = M.project_for("/x/pmm-iris/main")
+eq("jj is asked for the workspace root in the login shell", call_for(stub, JJ_PROBE).argv,
+  { shell(), "-lc", JJ_PROBE })
+eq("jj is asked in the directory the flow was started in", call_for(stub, JJ_PROBE).cwd,
+  "/x/pmm-iris/main")
+eq("the git probe asks for the toplevel in the login shell", call_for(stub, GIT_TOPLEVEL).argv,
+  { shell(), "-lc", GIT_TOPLEVEL })
+eq("the git probe runs in the directory the flow was started in",
+  call_with(stub, GIT_TOPLEVEL).cwd, "/x/pmm-iris/main")
+eq("the listing is read through the login shell", call_with(stub, GIT_LISTING).argv,
+  { shell(), "-lc", GIT_LISTING })
+eq("the listing runs in the probed checkout", call_with(stub, GIT_LISTING).cwd,
+  "/x/pmm-iris/main")
+eq("the common directory is read for the name", call_with(stub, GIT_COMMON).argv,
+  { shell(), "-lc", GIT_COMMON })
+eq("the common directory is read in the probed checkout", call_with(stub, GIT_COMMON).cwd,
+  "/x/pmm-iris/main")
+-- In a colocated jj checkout git may never take a lock, so the flag is on every
+-- read -- and no path is spliced into a command line, which is why each of these
+-- is one constant line.
+eq("git is read three times, and only with --no-optional-locks", git_reads(stub), 3)
 
-stub = project_stub()
+eq("the vcs that owns the directory", project and project.vcs, "git")
+eq("the root is the checkout the probes named", project and project.root,
+  "/x/pmm-iris/main")
+eq("the base is the bare wrapper", project and project.base, "/x/pmm-iris")
+eq("main is the checkout beside the wrapper", project and project.main,
+  "/x/pmm-iris/main")
+eq("the name comes from the common directory", project and project.name, "pmm-iris")
+eq("a directory that needed no change has no notice", project and project.notices, {})
+
+-- A colocated jj checkout is jj's for every mutation and git's for every read, so
+-- it answers jj and converts nothing -- the listing is a read and still runs.
+stub = project_stub{ jj = { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" } }
 project = M.project_for("/x/pmm-iris/main")
-eq("project root", project and project.root, "/x/pmm-iris")
-eq("project name", project and project.name, "pmm-iris")
-eq("project main worktree", project and project.main, "/x/pmm-iris/main")
-eq("wt list is one command in the login shell", call_for(stub, "wt list --format=json").argv,
-  { shell(), "-lc", "wt list --format=json" })
-eq("wt list runs in the project root", call_for(stub, "wt list --format=json").cwd, "/x/pmm-iris")
+eq("a colocated checkout is a jj project", project and project.vcs, "jj")
+eq("a colocated checkout still reads git for the listing", times(stub, GIT_LISTING), 1)
+eq("a colocated checkout converts nothing", times(stub, JJ_CONVERT), 0)
+eq("a colocated checkout has no notice", project and project.notices, {})
 
--- The path that matters: worktrunk reports schema 2, and only a decoded
--- boolean main flag finds the main worktree.
-stub.json_replies["wt list"] = { items = { { worktree = { path = "/x/pmm-iris/main", main = false } } } }
-eq("no main worktree message", select(2, M.project_for("/x/pmm-iris/main")),
-  "no main worktree found for /x/pmm-iris")
+-- A non-colocated jj checkout answers jj and nothing of git's. It is converted
+-- in place by jj's own command -- git never mutates a jj checkout -- and the
+-- notice belongs to the call that did it.
+stub = project_stub{ jj = { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" },
+  uncolocated = true }
+project = M.project_for("/x/pmm-iris/main")
+eq("a non-colocated checkout converts in place", call_with(stub, JJ_CONVERT).cwd,
+  "/x/pmm-iris/main")
+eq("a non-colocated checkout is a jj project", project and project.vcs, "jj")
+eq("a non-colocated checkout reports one notice", project and #project.notices, 1)
+contains("the notice names the directory it converted", project and project.notices[1],
+  "/x/pmm-iris/main")
+contains("the notice names the conversion", project and project.notices[1],
+  "with jj git colocation enable")
+-- The notice is a line a person reads, so it is a sentence: it opens by saying
+-- what happened and ends like one, rather than trailing off as a clause.
+eq("the notice is a sentence", (project and project.notices[1] or ""):match("^Converted .*%.$") ~= nil,
+  true)
+eq("a converted checkout still answers its base", project and project.base, "/x/pmm-iris")
+eq("a converted checkout still answers main", project and project.main,
+  "/x/pmm-iris/main")
+
+project = M.project_for("/x/pmm-iris/main")
+eq("a second call converts nothing", times(stub, JJ_CONVERT), 1)
+eq("a second call reports no notice", project and project.notices, {})
+
+-- A conversion that fails is a loud error carrying jj's own words, never a flow
+-- that carries on in a checkout git cannot read.
+stub = project_stub{
+  jj = { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" },
+  uncolocated = true,
+  convert = { ok = false, code = 1, stdout = "",
+    stderr = "Error: could not write .git\nsecond line\n" },
+}
+local converted, converted_message = M.project_for("/x/pmm-iris/main")
+eq("a conversion that fails is an error", converted, nil)
+contains("a failed conversion carries jj's own words", converted_message,
+  "could not turn /x/pmm-iris/main into a colocated jj checkout: Error: could not write .git")
+contains("a failed conversion says what to run", converted_message,
+  "jj git colocation enable")
+
+-- The wrapper root itself is a bare repository, so the toplevel probe has no
+-- working tree to name there. That directory is where the wrapper's .beads lives
+-- and where the key is pressed, so it is a start point: the listing is what says
+-- it is the wrapper, and its first record is both the root and the base.
+stub = project_stub{ toplevel = { ok = false, code = 128, stdout = "",
+  stderr = "fatal: this operation must be run in a work tree\n" } }
+project = M.project_for("/x/pmm-iris")
+eq("a bare wrapper root is a git project", project and project.vcs, "git")
+eq("a bare wrapper root is its own root", project and project.root, "/x/pmm-iris")
+eq("a bare wrapper root is its own base", project and project.base, "/x/pmm-iris")
+eq("a bare wrapper root keeps main beside it", project and project.main,
+  "/x/pmm-iris/main")
+eq("a bare wrapper root is named after the wrapper", project and project.name, "pmm-iris")
+eq("a bare wrapper root changes nothing", project and project.notices, {})
+eq("the wrapper root is listed from the directory that was probed",
+  call_with(stub, GIT_LISTING).cwd, "/x/pmm-iris")
+eq("the wrapper root is named from there too", call_with(stub, GIT_COMMON).cwd,
+  "/x/pmm-iris")
+
+-- A jj that ran, exited 0 and named no root is a refusal of its own, and it is
+-- not the wrapper's bare root: jj said this directory is its and named nothing,
+-- so the listing is never read on its behalf. The refusal is vcs_state's, so the
+-- remedy is the one that fits a jj which demonstrably ran -- look again, not
+-- install a newer one.
+stub = project_stub{ jj = { ok = true, code = 0, stdout = "", stderr = "" } }
+stub.exec_replies[GIT_TOPLEVEL] = { ok = false, code = 128, stdout = "",
+  stderr = "fatal: this operation must be run in a work tree\n" }
+local silent, silent_message = M.project_for("/x/pmm-iris")
+eq("a jj that names no root is not a bare wrapper root", silent, nil)
+contains("a jj that names no root says what jj answered", silent_message,
+  "jj answered but named no workspace root")
+contains("a jj that ran prescribes no install", silent_message,
+  "run jj workspace root in it")
+eq("a jj that named no root never reaches the listing", times(stub, GIT_LISTING), 0)
+
+-- A directory git cannot name whose listing opens with a working tree is not a
+-- wrapper: there is no bare root for the worktrees to hang off, so the refusal
+-- stands rather than being answered with a made-up one.
+stub = project_stub{ toplevel = { ok = false, code = 128, stdout = "",
+  stderr = "fatal: this operation must be run in a work tree\n" },
+  listing = { ok = true, code = 0,
+    stdout = "worktree /x/pmm-iris/main\nHEAD abc\nbranch refs/heads/main\n", stderr = "" } }
+contains("a listing that opens with a worktree is still a refusal",
+  select(2, M.project_for("/x/pmm-iris")), "neither a git worktree nor a jj workspace")
+
+-- Neither probe naming a root is not a project: the message says that, and where
+-- the flow can be started instead. A directory that is no repository at all
+-- refuses every read below, which is what keeps the bare-root answer above from
+-- turning into "any directory is a project".
+stub = project_stub{ toplevel = { ok = false, code = 128, stdout = "",
+  stderr = "fatal: not a git repository (or any of the parent directories): .git\n" },
+  listing = { ok = false, code = 128, stdout = "",
+    stderr = "fatal: not a git repository (or any of the parent directories): .git\n" } }
+local none, none_message = M.project_for("/tmp")
+eq("a directory in neither a worktree nor a workspace returns nil", none, nil)
+contains("a directory in neither is named as neither", none_message,
+  "neither a git worktree nor a jj workspace")
+contains("a directory in neither says where to start", none_message, "Start the flow")
+
+-- A probe that could not start at all is not a tool saying no: a machine without
+-- jj must not look like a plain git repository, so it is refused by floor.
+stub = project_stub()
+stub.exec_replies[JJ_PROBE] = { ok = false, code = 127, stdout = "",
+  stderr = "zsh: command not found: jj\n" }
+eq("a jj that did not run is a refusal naming its floor",
+  select(2, M.project_for("/x/pmm-iris/main")),
+  "jj did not run (exit 127); jj 0.47 or newer is required")
 
 stub = project_stub()
-stub.exec_replies["wt list --format=json"] = { ok = false, code = 1, stdout = "", stderr = "not a worktrunk repo\nsecond line\n" }
-eq("wt failure message", select(2, M.project_for("/x/pmm-iris/main")),
-  "worktrunk could not list worktrees for /x/pmm-iris: not a worktrunk repo")
+stub.exec_replies[GIT_TOPLEVEL] = { ok = false, code = 127, stdout = "",
+  stderr = "sh: git: command not found\n" }
+eq("a git that did not run is a refusal naming its floor",
+  select(2, M.project_for("/x/pmm-iris/main")),
+  "git did not run (exit 127); git 2.31 or newer is required")
 
-stub = project_stub()
-stub.exec_replies["wt list --format=json"] = { ok = false, code = 127, stdout = "", stderr = "wt: command not found\n" }
-eq("a wt the login shell cannot find is reported", select(2, M.project_for("/x/pmm-iris/main")),
-  "worktrunk could not list worktrees for /x/pmm-iris: wt: command not found")
+-- A jj workspace whose git did not run is not converted on that git's behalf: the
+-- conversion is a change, and a git that never saw the checkout said nothing
+-- about whether it needs one. The listing's own failure is what a person reads.
+stub = project_stub{ jj = { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" } }
+stub.exec_replies[GIT_TOPLEVEL] = { ok = false, code = 127, stdout = "",
+  stderr = "sh: git: command not found\n" }
+stub.exec_replies[GIT_LISTING] = { ok = false, code = 127, stdout = "",
+  stderr = "sh: git: command not found\n" }
+eq("a jj workspace with no git is not converted", times(stub, JJ_CONVERT), 0)
+eq("a jj workspace with no git fails on the listing",
+  select(2, M.project_for("/x/pmm-iris/main")),
+  "git could not list the worktrees of /x/pmm-iris/main: sh: git: command not found")
 
--- The cross-task contract: a relative common dir names no project, so it is
--- refused rather than turned into empty strings.
-stub = project_stub()
-stub.exec_replies.git = { ok = true, code = 0, stdout = ".git\n", stderr = "" }
-local relative_project, relative_message = M.project_for("/x/pmm-iris/main")
-eq("a relative common dir returns nil", relative_project, nil)
+-- A relative common directory names no project: the plain form of the command
+-- prints ".git", which project_from_common_dir refuses rather than turn into
+-- empty strings.
+stub = project_stub{ common = { ok = true, code = 0, stdout = ".git\n", stderr = "" } }
+local relative, relative_message = M.project_for("/x/pmm-iris/main")
+eq("a relative common dir returns nil", relative, nil)
 contains("a relative common dir names the directory", relative_message, "/x/pmm-iris/main")
+contains("a relative common dir says what to run", relative_message, "rev-parse")
 
-stub = project_stub()
-stub.exec_replies.git = nil
-eq("a git that cannot start says so", select(2, M.project_for("/tmp")),
-  "git could not be run: git: executable file not found in PATH")
+-- An unreadable listing is not a listing without a main checkout, and the message
+-- carries git's own first line rather than the whole story.
+stub = project_stub{ listing = { ok = false, code = 1, stdout = "",
+  stderr = "fatal: not a git repository\nsecond line\n" } }
+eq("a listing that fails says why", select(2, M.project_for("/x/pmm-iris/main")),
+  "git could not list the worktrees of /x/pmm-iris/main: fatal: not a git repository")
 
--- An unreadable listing is not the same as a listing with no main worktree, and
--- rex.json.decode answers bad text with nil plus a reason instead of raising.
-stub = project_stub()
-stub.json_replies["wt list"] = nil          -- stdout was not JSON
-eq("garbage listing message", select(2, M.project_for("/x/pmm-iris/main")),
-  "could not read the worktrunk listing for /x/pmm-iris: rex.json.decode: text is not valid JSON")
-
-stub = project_stub()
-stub.exec_replies["wt list --format=json"] = { ok = true, code = 0, stdout = "", stderr = "" }
-eq("empty listing message", select(2, M.project_for("/x/pmm-iris/main")),
-  "could not read the worktrunk listing for /x/pmm-iris: rex.json.decode: text is not valid JSON")
-
--- Valid JSON that is not an object -- a string, a number, null -- decodes without
--- a reason, so the message has to say what arrived instead of claiming there was
--- no value at all.
-stub = project_stub()
-stub.json_replies["wt list"] = "just a string"
-eq("a listing that is not an object message", select(2, M.project_for("/x/pmm-iris/main")),
-  "could not read the worktrunk listing for /x/pmm-iris: the listing decoded to a string, not an object")
+stub = project_stub{ common = { ok = false, code = 128, stdout = "",
+  stderr = "fatal: bad object HEAD\n" } }
+eq("a common directory that cannot be named says why",
+  select(2, M.project_for("/x/pmm-iris/main")),
+  "git could not name the common directory of /x/pmm-iris/main: fatal: bad object HEAD")
 
 -- has_beads() ---------------------------------------------------------------
 

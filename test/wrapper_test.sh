@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
 # The tab's command: the POSIX sh wrapper init.lua hands to Rex.
 #
-# The wrapper exists so the pane outlives the agent: worktrunk switches the
-# worktree, the agent runs in it, and a login shell stays behind, in the
-# worktree, with everything printed above it still readable. It is run here for
-# real -- with a stand-in `wt` that answers the way worktrunk does, a stand-in
-# `git` for the fetch it makes before creating a branch, a stand-in agent, and a
-# stand-in SHELL -- because what matters is shell behaviour: which directory the
-# agent and the shell end up in, which words reach `wt switch`, that a failed
-# switch never starts the agent, and that the answer (a branch, a prompt) is
-# data and not program text.
+# The wrapper exists so the pane outlives the agent: git makes the checkout the
+# caller decided, the agent runs in it, and a login shell stays behind, in that
+# directory, with everything printed above it still readable. It is run here for
+# real -- with a stand-in `git` that records the words it was given one per line,
+# a stand-in agent and a stand-in SHELL -- because what matters is shell
+# behaviour: which directory the agent and the shell end up in, which words reach
+# git and in what order, that a failed fetch costs one line and the create runs
+# from the ref as it is, that a failed create never starts the agent, and that the
+# answer (a branch, a path, a prompt) is data and not program text.
 #
-# The program under test is taken out of the argv the module builds, so this
-# file runs exactly the string Rex hands to `sh -c`.
+# Both vcs are run for real. The jj cases build a real colocated repo -- a git
+# clone with one commit on main and jj's repo on top of it, the shape this flow
+# works in -- and hand the words to a real jj, because what is asserted there is
+# that jj makes the workspace and names the branch while git is never asked to
+# mutate anything. That jj stand-in only records and forwards; the wrapper itself
+# always runs through the machine's own `sh`.
+#
+# The program under test is taken out of the argv the module builds, so this file
+# runs exactly the string Rex hands to `sh -c`.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -35,7 +42,10 @@ fail() {
 ran=$((ran + 1))
 script=$(init="$PWD/init.lua" lua -e '
   local M = dofile(os.getenv("init"))
-  local argv = M.new_tab_argv("proj", { branch = "feat/x1", create = true })
+  local argv = M.new_tab_argv("proj", {
+    branch = "feat/x1", vcs = "git", name = "feat-x1",
+    path = "/nonexistent/feat-x1", create = true,
+  })
   io.write(argv[3] or "")
 ' 2>"$tmp/lua-err")
 if [ -z "$script" ]; then
@@ -56,38 +66,45 @@ if ! sh -n "$tmp/script.sh" \
 fi
 
 bin=$tmp/bin
-worktree=$tmp/worktree
 start=$tmp/start
-mkdir -p "$bin" "$worktree" "$start"
+mkdir -p "$bin" "$start"
 
-# worktrunk, stood in for: it records the words it was given, one per line, then
-# answers like `wt switch --no-cd --format=json` -- the switch's result as JSON
-# on stdout, hook output on stderr -- or fails the way it does for a branch it
-# does not know. It also records the credential-prompt guard it inherited from
-# the wrapper, and that it ran, in the call order the fetch is checked against.
-cat >"$bin/wt" <<'EOF'
-#!/bin/sh
-: >"$WT_WORDS"
-printf 'wt %s\n' "$1" >>"${CALL_ORDER:-/dev/null}"
-printf 'GIT_TERMINAL_PROMPT=%s\n' "${GIT_TERMINAL_PROMPT-unset}" >"${WT_ENV:-/dev/null}"
-for word in "$@"; do printf '%s\n' "$word" >>"$WT_WORDS"; done
-if [ "${WT_FAIL:-0}" = 1 ]; then
-  printf '✗ No branch named %s\n' "$1" >&2
-  exit 1
-fi
-printf '{"action":"switched","path":"%s"}\n' "$WT_PATH"
-EOF
-
-# git, stood in for: the fetch a create makes before it switches. It writes the
-# words it was given into $GIT_CALLS -- so the remote under test is read from
-# what git was told rather than from what the wrapper meant -- and fails when
-# GIT_EXIT says so. It sits in $bin, so every run has it on PATH; only a create
-# with a remote reaches it, which is what the marker's absence asserts.
+# git, stood in for: it records the words it was given, one per line, into
+# $GIT_WORDS -- so the ref, the remote and the path under test are read from what
+# git was told rather than from what the wrapper meant -- and the credential
+# guard it inherited into $GIT_ENV. It answers exit 0 unless GIT_EXIT says
+# otherwise, fails only the subcommand GIT_FAIL names (a fetch that fails must not
+# stop the create), and makes the directory `worktree add` was pointed at, because
+# a real one does and the wrapper enters it afterwards.
+#
+# It also says something, the way a real git does: one line on stdout when it
+# succeeds and one on stderr every time. A stand-in that stayed silent would make
+# "the pane said nothing" pass for free, and the two claims this wrapper makes
+# about output -- the fetch's words are dropped, git's own words are not -- would
+# be asserted against nothing.
 cat >"$bin/git" <<'EOF'
 #!/bin/sh
-printf '%s\n' "$*" >>"${GIT_CALLS:-/dev/null}"
-printf 'git %s\n' "$*" >>"${CALL_ORDER:-/dev/null}"
-exit "${GIT_EXIT:-0}"
+words=$*
+sub=${1:-}
+printf 'git err: %s\n' "$words" >&2
+printf '%s GIT_TERMINAL_PROMPT=%s\n' "$sub" "${GIT_TERMINAL_PROMPT-unset}" \
+  >>"${GIT_ENV:-/dev/null}"
+for word in "$@"; do printf '%s\n' "$word" >>"${GIT_WORDS:-/dev/null}"; done
+if [ "${GIT_EXIT:-0}" != 0 ]; then
+  exit "${GIT_EXIT}"
+fi
+if [ "${GIT_FAIL:-}" = "$sub" ]; then
+  exit 1
+fi
+if [ "$sub" = worktree ] && [ "${2:-}" = add ]; then
+  shift 2
+  if [ "${1:-}" = -b ]; then
+    shift 2
+  fi
+  mkdir -p -- "${1:-}" 2>/dev/null
+fi
+printf 'git out: %s\n' "$words"
+exit 0
 EOF
 
 # The agent, stood in for: it says where it is and what it was given, which is
@@ -123,12 +140,82 @@ trap ': >"$GOT_INT"; exit 0' INT
 while :; do sleep 0.1; done
 EOF
 
-chmod +x "$bin/wt" "$bin/git" "$bin/agent" "$bin/agent-killed" "$bin/agent-trapping" "$tmp/shell"
+chmod +x "$bin/git" "$bin/agent" "$bin/agent-killed" "$bin/agent-trapping" "$tmp/shell"
 
-# The wrapper is run by the machine's own `sh`, resolved here so a run can take
-# every tool but `wt` off the PATH (that is how a missing jq is tested). Every
-# sh the machine has is kept too: the wrapper has to survive a ^C on all of
-# them, and dash is the one whose wait dies first.
+# jj is required, never skipped: the jj cases below build a real colocated repo
+# and read the words back out of a real jj, so a file that skipped them would
+# report green for a path nobody ran. A machine without jj cannot run this file.
+ran=$((ran + 1))
+jj_real=$(command -v jj)
+git_real=$(command -v git)
+if [ -z "$jj_real" ] || [ -z "$git_real" ]; then
+  fail "jj and git are installed" "jj: ${jj_real:-none}, git: ${git_real:-none}"
+  printf '%d of %d assertions failed\n' "$fails" "$ran"
+  exit 1
+fi
+
+# jj records an author on the commit a workspace starts at, so the fixture says
+# who that is: a machine with no jj config and one with a config then run the
+# same, and nothing below asserts the name.
+export JJ_USER="rex-config test" JJ_EMAIL="test@rex-config.invalid"
+
+# The jj PATH: a jj that records and forwards, and a git that records and
+# forwards. A colocated workspace makes jj call git itself for the orphan
+# worktree under it, so the git on this PATH has to be a working git -- and what
+# the jj cases assert is that no fetch and no worktree of the wrapper's own ever
+# reach it.
+jjbin=$tmp/jjbin
+mkdir -p "$jjbin"
+cat >"$jjbin/jj" <<'EOF'
+#!/bin/sh
+for word in "$@"; do printf '%s\n' "$word" >>"${JJ_WORDS:-/dev/null}"; done
+second=${2:-}
+fail=
+case ${1:-} in
+  git) [ "$second" = fetch ] && fail=${FETCH_FAIL:-} ;;
+  workspace) [ "$second" = add ] && fail=${ADD_FAIL:-} ;;
+  bookmark) fail=${BOOKMARK_FAIL:-} ;;
+esac
+if [ -n "$fail" ] && [ "$fail" != 0 ]; then
+  printf 'jj err: %s\n' "$*" >&2
+  exit 1
+fi
+# VANISH stands in for a workspace that goes away between the create and the
+# bookmark: the real `workspace add` runs, and then the directory it made is
+# removed, so the wrapper's `cd` into it is the step that fails. Nothing else in
+# this file can make a path disappear out from under a run.
+#
+# The directory is `$6` because that is where the wrapper's argument order puts
+# it: `jj workspace add --colocate --name <name> <path> -r <ref>` with the path
+# as the sixth word. Reordered arguments would make this delete something else,
+# so the guard below checks the word first: with `-r` there instead, the run
+# fails here and loudly rather than removing a directory the wrapper uses.
+if [ "${VANISH:-0}" != 0 ] && [ "${1:-}" = workspace ] && [ "$second" = add ]; then
+  case ${4:-} in
+    --name) ;;
+    *) printf 'wrapper_test: the path is $6 only while the argv is workspace add --colocate --name <name> <path>; argv was: %s\n' "$*" >&2; exit 1 ;;
+  esac
+  case ${7:-} in
+    -r|"") ;;
+    *) printf 'wrapper_test: the path is $6 only while nothing follows it but -r <ref>; argv was: %s\n' "$*" >&2; exit 1 ;;
+  esac
+  "$JJ_REAL" "$@"
+  status=$?
+  if [ -n "${6:-}" ]; then rm -rf -- "$6"; fi
+  exit "$status"
+fi
+exec "$JJ_REAL" "$@"
+EOF
+cat >"$jjbin/git" <<'EOF'
+#!/bin/sh
+for word in "$@"; do printf '%s\n' "$word" >>"${GIT_WORDS:-/dev/null}"; done
+exec "$GIT_REAL" "$@"
+EOF
+chmod +x "$jjbin/jj" "$jjbin/git"
+
+# The wrapper is run by the machine's own `sh`, resolved here. Every sh the
+# machine has is kept too: the wrapper has to survive a ^C on all of them, and
+# dash is the one whose wait dies first.
 sh_bin=$(command -v sh)
 shells=$sh_bin
 if command -v dash >/dev/null 2>&1; then
@@ -137,48 +224,69 @@ fi
 
 # Run the wrapper the way Rex runs the tab: as an argv with no shell in between,
 # the tab's own directory as cwd, and the answer under test as its parameters --
-# the four positional words (branch, base, remote, worktree) and then the agent,
-# its arguments and the prompt. WRAPPER_PATH narrows the PATH for the run,
-# RUN_SHELL picks the sh, TEST_SHELL replaces the stand-in shell, TEST_WT_PATH
-# the path worktrunk reports, GIT_EXIT makes the stand-in git fail, and
-# STDIN_FROM what the pane's stdin is (a file of commands, for a fallback sh
-# that is not a stub). The stand-ins' records are cleared first, so an
-# assertion that something never ran reads that run alone. Sets $status and
-# leaves stdout in $tmp/out, stderr in $tmp/err.
+# the seven values the caller decided before anything was created (branch, vcs,
+# name, ref, remote, path, mode) and then the agent, its arguments and the prompt.
+# RUN_DIR is that directory -- the main checkout -- and defaults to the stand-in
+# start dir the git cases use. WRAPPER_PATH narrows the PATH for the run (the jj
+# cases point it at the recording jj), RUN_SHELL picks the sh, TEST_SHELL
+# replaces the stand-in shell, GIT_EXIT and GIT_FAIL make the stand-in git fail,
+# FETCH_FAIL, ADD_FAIL, BOOKMARK_FAIL and VANISH make the stand-in jj fail one
+# step, or make the workspace it just made disappear, and STDIN_FROM is what the
+# pane's stdin is (a file of commands, for a fallback sh that is not a stub).
+# The stand-ins' records are cleared first, so an assertion that something never
+# ran reads that run alone. Sets $status and leaves stdout in $tmp/out, stderr in
+# $tmp/err.
 run_wrapper() {
-  local branch=$1 base=$2 remote=$3 dir=$4
-  shift 4
-  rm -f "$tmp/git-calls" "$tmp/calls"
+  local branch=$1 vcs=$2 name=$3 ref=$4 remote=$5 dir=$6 mode=$7
+  shift 7
+  rm -f "$tmp/git-words" "$tmp/git-env" "$tmp/jj-words"
   (
-    cd "$start" || exit 1
+    cd "${RUN_DIR:-$start}" || exit 1
     PATH=${WRAPPER_PATH:-$bin:$PATH}
     SHELL=${TEST_SHELL:-$tmp/shell}
-    WT_WORDS=$tmp/wt-words WT_PATH=${TEST_WT_PATH:-$worktree} WT_FAIL=${WT_FAIL:-0}
-    WT_ENV=$tmp/wt-env GIT_CALLS=$tmp/git-calls GIT_EXIT=${GIT_EXIT:-0}
-    CALL_ORDER=$tmp/calls
-    export PATH SHELL WT_WORDS WT_PATH WT_FAIL WT_ENV GIT_CALLS GIT_EXIT CALL_ORDER
-    "${RUN_SHELL:-$sh_bin}" -c "$script" sh "$branch" "$base" "$remote" "$dir" "$@"
+    GIT_WORDS=$tmp/git-words GIT_ENV=$tmp/git-env
+    GIT_EXIT=${GIT_EXIT:-0} GIT_FAIL=${GIT_FAIL:-}
+    GIT_REAL=$git_real JJ_WORDS=$tmp/jj-words JJ_REAL=$jj_real
+    FETCH_FAIL=${FETCH_FAIL:-} ADD_FAIL=${ADD_FAIL:-} BOOKMARK_FAIL=${BOOKMARK_FAIL:-}
+    VANISH=${VANISH:-0}
+    export PATH SHELL GIT_WORDS GIT_ENV GIT_EXIT GIT_FAIL GIT_REAL
+    export JJ_WORDS JJ_REAL FETCH_FAIL ADD_FAIL BOOKMARK_FAIL VANISH
+    "${RUN_SHELL:-$sh_bin}" -c "$script" sh \
+      "$branch" "$vcs" "$name" "$ref" "$remote" "$dir" "$mode" "$@"
   ) >"$tmp/out" 2>"$tmp/err" <"${STDIN_FROM:-/dev/null}"
   status=$?
 }
 
-# A create run: worktrunk is asked to create the branch from the base, the agent
-# runs in the worktree it made, and a login shell is left there.
+# A destination no earlier case created: the path is the caller's, and the
+# wrapper refuses a directory that is already there, so each create case names
+# its own.
+dest=$tmp/create
+rm -rf -- "$dest"
+
+# A create run: git is asked for the branch from the ref, the agent runs in the
+# directory that was named before anything was created, and a login shell is left
+# there.
 ran=$((ran + 1))
-run_wrapper feat/x1 @ "" "" agent "/brainstorming for bead p-1"
+run_wrapper feat/x1 git feat-x1 origin/main origin "$dest" create agent \
+  "/brainstorming for bead p-1"
 if [ "$status" -ne 0 ]; then
   fail "a create run finishes" "exit $status: $(cat "$tmp/err")"
 fi
 
+# The fetch and the create, in that order and word for word: the remote is
+# fetched first, so the branch starts from the ref as the fetch left it, and the
+# path is the caller's -- git is told where to put the checkout rather than asked
+# where it went.
 ran=$((ran + 1))
-printf 'switch\n--create\nfeat/x1\n--base\n@\n--no-cd\n--format=json\n' >"$tmp/want"
-if ! diff -u "$tmp/want" "$tmp/wt-words"; then
-  fail "a create run asks worktrunk to create the branch from the base"
+printf 'fetch\n--quiet\norigin\nworktree\nadd\n-b\nfeat/x1\n%s\norigin/main\n' \
+  "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/git-words"; then
+  fail "a create fetches the remote, then adds the worktree at the path it was given"
 fi
 
 ran=$((ran + 1))
-if ! grep -qx "agent pwd: $worktree" "$tmp/out"; then
-  fail "the agent runs in the worktree" "output: $(cat "$tmp/out")"
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "the agent runs in the directory that was named" "output: $(cat "$tmp/out")"
 fi
 
 ran=$((ran + 1))
@@ -187,8 +295,8 @@ if ! grep -qxF "agent arg: /brainstorming for bead p-1" "$tmp/out"; then
 fi
 
 ran=$((ran + 1))
-if ! grep -qx "shell pwd: $worktree" "$tmp/out"; then
-  fail "the shell lands in the worktree" "output: $(cat "$tmp/out")"
+if ! grep -qx "shell pwd: $dest" "$tmp/out"; then
+  fail "the shell lands in the new directory" "output: $(cat "$tmp/out")"
 fi
 
 ran=$((ran + 1))
@@ -196,304 +304,284 @@ if ! grep -qx "shell args: -l" "$tmp/out"; then
   fail "the shell is a login shell" "output: $(cat "$tmp/out")"
 fi
 
-# Creating with no base named: worktrunk's own default, so the parameter is
-# empty and --base is not sent.
-ran=$((ran + 1))
-run_wrapper feat/x1 "" "" "" agent "p"
-printf 'switch\n--create\nfeat/x1\n--no-cd\n--format=json\n' >"$tmp/want"
-if ! diff -u "$tmp/want" "$tmp/wt-words"; then
-  fail "a create run with no base sends no --base"
-fi
-
-ran=$((ran + 1))
-if grep -qx -- '--base' "$tmp/wt-words"; then
-  fail "an empty base is no --base word at all" "words: $(cat "$tmp/wt-words")"
-fi
-
-# An empty worktree name is no --path word at all: the create above had one, and
-# worktrunk's own worktree-path template decides where the worktree goes.
-ran=$((ran + 1))
-if grep -qx -- '--path' "$tmp/wt-words"; then
-  fail "an empty worktree name is no --path word" "words: $(cat "$tmp/wt-words")"
-fi
-
-# A worktree name the person typed: worktrunk is told where to put the worktree
-# and the branch keeps its own name. The word arrives as the main worktree's
-# sibling -- `../<name>`, which is what new_tab_argv builds and what worktrunk's
-# own worktree-path template would have produced -- because the tab runs in the
-# main worktree.
-ran=$((ran + 1))
-run_wrapper feat/x1 "" "" "../bug-58h" agent "/brainstorming"
-printf 'switch\n--create\nfeat/x1\n--path\n../bug-58h\n--no-cd\n--format=json\n' >"$tmp/want"
-if ! diff -u "$tmp/want" "$tmp/wt-words"; then
-  fail "a worktree name is sent as --path"
-fi
-
-ran=$((ran + 1))
-if ! grep -qx "agent pwd: $worktree" "$tmp/out"; then
-  fail "a worktree name still lands the agent in the worktree" "output: $(cat "$tmp/out")"
-fi
-
-# The base and the remote ---------------------------------------------------
-#
-# A new branch starts from a real, named ref, and a ref that lives on a remote
-# is fetched first, so the branch starts from what the remote has now rather
-# than from whatever this machine last saw. Both words are the picker's answer:
-# the wrapper reads the remote it is handed and never derives "origin" from the
-# ref's shape, and it passes the base on verbatim -- a ref name with a slash is
-# one word, not a glob and not two arguments.
-
 # The fetch's guard: an invisible credential prompt is the hang
-# GIT_TERMINAL_PROMPT=0 exists to prevent, and it is exported before the fetch
-# and the switch, so worktrunk and the hooks it runs inherit it too.
+# GIT_TERMINAL_PROMPT=0 exists to prevent, and it is exported before both calls,
+# so the create inherits it as well as the fetch.
 ran=$((ran + 1))
-run_wrapper feat/x1 origin/main origin "" agent "/brainstorming"
-if ! grep -qx 'GIT_TERMINAL_PROMPT=0' "$tmp/wt-env"; then
-  fail "wt runs with GIT_TERMINAL_PROMPT=0" "recorded: $(cat "$tmp/wt-env" 2>/dev/null)"
+if [ ! -s "$tmp/git-env" ] || grep -qv 'GIT_TERMINAL_PROMPT=0$' "$tmp/git-env"; then
+  fail "git runs with GIT_TERMINAL_PROMPT=0" "recorded: $(cat "$tmp/git-env" 2>/dev/null)"
 fi
 
-# The fetch comes first, from the remote the picker named, and the switch runs
-# after it -- so the branch is made from the ref as the fetch left it.
+# The fetch says nothing at all on the pane -- its output is redirected into
+# nothing, so neither its progress nor its errors reach the person -- while the
+# create's own words do, because the create is the step being watched. So the
+# pane's stdout is git's create line, then the agent, then the shell, and nothing
+# else; and no word of the fetch is anywhere on it.
 ran=$((ran + 1))
-printf 'git fetch --quiet origin\nwt switch\n' >"$tmp/want"
-if ! diff -u "$tmp/want" "$tmp/calls"; then
-  fail "a create fetches the base's remote before it switches"
-fi
-
-# The base reaches worktrunk as itself, right after --base.
-ran=$((ran + 1))
-printf 'switch\n--create\nfeat/x1\n--base\norigin/main\n--no-cd\n--format=json\n' >"$tmp/want"
-if ! diff -u "$tmp/want" "$tmp/wt-words"; then
-  fail "the base reaches wt switch verbatim"
-fi
-
-# The fetch is the pane's business and says nothing on its stdout: the agent
-# and the shell are what wrote there, and a fetch that added a line of its own
-# -- git's progress, say -- would sit in the middle of their answers.
-ran=$((ran + 1))
-printf 'agent pwd: %s\nagent arg: /brainstorming\nshell pwd: %s\nshell args: -l\n' \
-  "$worktree" "$worktree" >"$tmp/want"
+printf 'git out: worktree add -b feat/x1 %s origin/main\n' "$dest" >"$tmp/want"
+printf 'agent pwd: %s\nagent arg: /brainstorming for bead p-1\n' "$dest" >>"$tmp/want"
+printf 'shell pwd: %s\nshell args: -l\n' "$dest" >>"$tmp/want"
 if ! diff -u "$tmp/want" "$tmp/out"; then
-  fail "a fetch adds nothing to the pane's stdout"
-fi
-
-# A base on a remote that is not origin: the wrapper fetches the word it was
-# given, upstream, and not the origin it could have assumed.
-ran=$((ran + 1))
-run_wrapper feat/x1 upstream/main upstream "" agent "/brainstorming"
-if ! grep -qx 'fetch --quiet upstream' "$tmp/git-calls"; then
-  fail "the remote the picker named is the one fetched, not origin" \
-    "git was given: $(cat "$tmp/git-calls" 2>/dev/null)"
+  fail "the fetch adds nothing to the pane, and the create's words are all git says"
 fi
 
 ran=$((ran + 1))
-printf 'switch\n--create\nfeat/x1\n--base\nupstream/main\n--no-cd\n--format=json\n' >"$tmp/want"
-if ! diff -u "$tmp/want" "$tmp/wt-words"; then
-  fail "a base from another remote reaches wt switch verbatim too"
+if grep -qE '^git (out|err): fetch ' "$tmp/out" "$tmp/err"; then
+  fail "the fetch's own output is dropped" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+# No ref: the base checkout's HEAD is what the branch starts from, so the create
+# is sent no ref word at all -- not an empty one, which would ask git for a
+# revision nobody named.
+dest=$tmp/noref
+rm -rf -- "$dest"
+ran=$((ran + 1))
+run_wrapper feat/x1 git feat-x1 "" "" "$dest" create agent "/brainstorming"
+printf 'worktree\nadd\n-b\nfeat/x1\n%s\n' "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/git-words"; then
+  fail "a create with no ref sends no ref word, and fetches nothing"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "a create with no ref still starts the agent in the new directory" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+# A remote with no ref: the remote is what decides whether there is anything to
+# fetch, and it is fetched -- with no ref word after the path, as above.
+dest=$tmp/remote-only
+rm -rf -- "$dest"
+ran=$((ran + 1))
+run_wrapper feat/x1 git feat-x1 "" origin "$dest" create agent "/brainstorming"
+printf 'fetch\n--quiet\norigin\nworktree\nadd\n-b\nfeat/x1\n%s\n' "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/git-words"; then
+  fail "a remote is fetched even when no ref was named"
+fi
+
+# An existing name is attached, not created: the branch keeps the name it has and
+# the worktree is added at the path, with no -b and no ref.
+dest=$tmp/attach
+rm -rf -- "$dest"
+ran=$((ran + 1))
+run_wrapper feat/x1 git feat-x1 "" "" "$dest" attach agent "/brainstorming"
+printf 'worktree\nadd\n%s\nfeat/x1\n' "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/git-words"; then
+  fail "an attach adds the existing branch at the path, and names no ref"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "an attach starts the agent in the new directory" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
 # A fetch that fails -- offline, a ref the remote no longer has, a credential
-# prompt nobody answers -- is one line on the pane and nothing more: the switch
+# prompt nobody answers -- is one line on the pane and nothing more: the create
 # still runs, and the branch starts from the ref as it is. Losing the work
 # because the network was down would be worse than a branch a fetch behind.
+dest=$tmp/failed-fetch
+rm -rf -- "$dest"
 ran=$((ran + 1))
-GIT_EXIT=1 run_wrapper feat/x1 upstream/main upstream "" agent "/brainstorming"
-if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $worktree" "$tmp/out"; then
-  fail "a failed fetch still leaves a shell in the worktree" \
+GIT_FAIL=fetch run_wrapper feat/x1 git feat-x1 origin/main origin "$dest" create agent \
+  "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $dest" "$tmp/out"; then
+  fail "a failed fetch still leaves a shell in the new directory" \
     "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
 ran=$((ran + 1))
-if ! grep -qxF 'rex-config: could not fetch upstream; feat/x1 starts from upstream/main as it is' \
+if ! grep -qxF 'rex-config: could not fetch origin; feat/x1 starts from origin/main as it is' \
   "$tmp/err"; then
-  fail "a failed fetch names the remote, the branch and the base" "stderr: $(cat "$tmp/err")"
+  fail "a failed fetch names the remote, the branch and the ref" "stderr: $(cat "$tmp/err")"
+fi
+
+# One line of the wrapper's own: git's create says its own words above it, and
+# what the count pins is that the fetch's failure cost exactly one sentence, not a
+# paragraph. The fetch's own error is part of the output that is dropped.
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed fetch says exactly one rex-config line" "stderr: $(cat "$tmp/err")"
 fi
 
 ran=$((ran + 1))
-if [ "$(wc -l <"$tmp/err" | tr -d ' ')" -ne 1 ]; then
-  fail "a failed fetch says exactly one line" "stderr: $(cat "$tmp/err")"
+if grep -qE '^git (out|err): fetch ' "$tmp/out" "$tmp/err"; then
+  fail "a failed fetch's own error is dropped" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
 ran=$((ran + 1))
-printf 'switch\n--create\nfeat/x1\n--base\nupstream/main\n--no-cd\n--format=json\n' >"$tmp/want"
-if ! diff -u "$tmp/want" "$tmp/wt-words"; then
-  fail "a failed fetch does not stop the switch"
+printf 'fetch\n--quiet\norigin\nworktree\nadd\n-b\nfeat/x1\n%s\norigin/main\n' \
+  "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/git-words"; then
+  fail "a failed fetch does not stop the create"
 fi
 
 ran=$((ran + 1))
-if ! grep -qx "agent pwd: $worktree" "$tmp/out"; then
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
   fail "a failed fetch does not stop the agent" "output: $(cat "$tmp/out")"
 fi
 
-# No remote: there is nothing to fetch, so git is never run at all. The marker
-# the stand-in writes is what tells "never" apart from "ran and did nothing".
+# A create that fails: git has said why on this pane's stderr, the agent is not
+# started at all -- never in a directory that was not made -- and the shell still
+# opens, in the tab's own directory, so the pane is usable rather than dead. The
+# one line names the branch, the path and the step that went wrong.
+dest=$tmp/create-failed
+rm -rf -- "$dest"
 ran=$((ran + 1))
-run_wrapper feat/x1 origin/main "" "" agent "/brainstorming"
-if [ -e "$tmp/git-calls" ]; then
-  fail "no remote means no fetch" "git was given: $(cat "$tmp/git-calls")"
-fi
-
-# A remote with no base to go with it: there is no ref to freshen and nothing a
-# failure line could name, so git is not run at all and the pane stays quiet --
-# the case that used to read "starts from  as it is".
-ran=$((ran + 1))
-GIT_EXIT=1 run_wrapper feat/x1 "" upstream "" agent "/brainstorming"
+GIT_EXIT=1 run_wrapper feat/x1 git feat-x1 "" "" "$dest" create agent "/brainstorming"
 if [ "$status" -ne 0 ]; then
-  fail "a base-less remote still starts the work" \
-    "exit $status: $(cat "$tmp/err")"
-elif [ -e "$tmp/git-calls" ]; then
-  fail "a base-less remote fetches nothing" \
-    "git was given: $(cat "$tmp/git-calls" 2>/dev/null)"
-elif [ -s "$tmp/err" ]; then
-  fail "a base-less remote says nothing about a ref" \
-    "stderr: $(cat "$tmp/err")"
-fi
-
-# A switch that fails: worktrunk has said why on stderr, the agent is not
-# started at all -- never in the wrong directory -- and the shell still opens,
-# in the tab's directory, so the pane is usable rather than dead.
-ran=$((ran + 1))
-WT_FAIL=1 run_wrapper nope/nothing @ "" "" agent "/brainstorming"
-if [ "$status" -ne 0 ]; then
-  fail "a failed switch still leaves a shell" "exit $status: $(cat "$tmp/err")"
+  fail "a failed create still leaves a shell" "exit $status: $(cat "$tmp/err")"
 fi
 
 ran=$((ran + 1))
 if grep -q "agent pwd" "$tmp/out"; then
-  fail "a failed switch never starts the agent" "output: $(cat "$tmp/out")"
+  fail "a failed create never starts the agent" "output: $(cat "$tmp/out")"
 fi
 
 ran=$((ran + 1))
 if ! grep -qx "shell pwd: $start" "$tmp/out"; then
-  fail "after a failed switch the shell stays in the tab's directory" \
+  fail "after a failed create the shell stays in the tab's directory" \
     "output: $(cat "$tmp/out")"
 fi
 
-# The switch failed, so the message names the switch as the step that went wrong
-# -- not a general "no path": the path-reading half has its own wording,
-# asserted below.
+# Exactly one line of the wrapper's own, and git's own words above it: the create
+# is not silenced on its way out, so a real `git worktree add` says `fatal: ...`
+# on this pane and the wrapper adds one sentence saying which step failed. What is
+# counted is the wrapper's line, not the total -- the total is git's to fill.
 ran=$((ran + 1))
-if ! grep -q "nope/nothing" "$tmp/err" || ! grep -q "not starting" "$tmp/err"; then
-  fail "a failed switch says which branch it could not switch to" \
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed create says exactly one rex-config line" "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -qF "rex-config: could not create feat/x1 at $dest" "$tmp/err" \
+  || ! grep -q 'git worktree add exited 1' "$tmp/err" \
+  || ! grep -q 'not starting agent' "$tmp/err"; then
+  fail "a failed create names the branch, the path, the step and what happens next" \
     "stderr: $(cat "$tmp/err")"
 fi
 
 ran=$((ran + 1))
-if ! grep -q 'wt switch nope/nothing failed (exit' "$tmp/err"; then
-  fail "a failed switch names the switch and its status" "stderr: $(cat "$tmp/err")"
-fi
-
-# The path cannot be read -- jq is missing here, which is the same empty path a
-# reply without one gives: nothing tells the wrapper where the worktree is, so
-# the agent is not started.
-ran=$((ran + 1))
-WRAPPER_PATH=$bin run_wrapper feat/x1 @ "" "" agent "/brainstorming"
-if [ "$status" -ne 0 ]; then
-  fail "a run with no jq still leaves a shell" "exit $status: $(cat "$tmp/err")"
+if ! grep -q 'git err: worktree add' "$tmp/err"; then
+  fail "a failed create leaves git's own words on the pane" \
+    "stderr: $(cat "$tmp/err")"
 fi
 
 ran=$((ran + 1))
-if grep -q "agent pwd" "$tmp/out"; then
-  fail "a worktree path that cannot be read never starts the agent" \
-    "output: $(cat "$tmp/out")"
+printf 'shell pwd: %s\nshell args: -l\n' "$start" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/out"; then
+  fail "a failed create adds nothing of its own to the pane's stdout"
+fi
+
+# A destination that is already there -- a stale directory from an earlier run,
+# or a name that is taken: nothing is created on top of it, git is never asked,
+# and the one line names the path and the branch.
+dest=$tmp/existing
+rm -rf -- "$dest"
+mkdir -p "$dest"
+ran=$((ran + 1))
+run_wrapper feat/x1 git feat-x1 origin/main origin "$dest" create agent "/brainstorming"
+if [ -e "$tmp/git-words" ]; then
+  fail "an existing destination is never created over" \
+    "git was given: $(cat "$tmp/git-words")"
 fi
 
 ran=$((ran + 1))
-if ! grep -qx "shell pwd: $start" "$tmp/out" || ! grep -q jq "$tmp/err"; then
-  fail "a missing jq is named and the shell stays put" \
+if grep -q "agent pwd" "$tmp/out" || ! grep -qx "shell pwd: $start" "$tmp/out"; then
+  fail "an existing destination starts no agent and still leaves a shell" \
     "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
-# The switch itself worked, so the failing step is reading the path out of its
-# reply: the message names that step rather than reporting a bare "exit 0", which
-# would send a reader looking for a switch that never failed.
 ran=$((ran + 1))
-if ! grep -q 'could not read the worktree path' "$tmp/err"; then
-  fail "a reply with no readable path names the failing step" "stderr: $(cat "$tmp/err")"
+if ! grep -qF "$dest already exists" "$tmp/err" || ! grep -q 'feat/x1' "$tmp/err"; then
+  fail "an existing destination names the path and the branch" "stderr: $(cat "$tmp/err")"
 fi
 
-# A worktree path that starts with a dash: `cd -dash` is a bad option to every
-# shell, so the wrapper has to end the options before handing the path over.
+# No path at all: the caller never says where the checkout goes, so nothing can
+# be created there. It is a caller bug, and it is answered like every other one
+# here -- one line, no agent, and a shell.
 ran=$((ran + 1))
-mkdir -p "$start/-dash"
-TEST_WT_PATH=-dash run_wrapper feat/x1 "" "" "" agent "/brainstorming"
-if ! grep -qx "agent pwd: $start/-dash" "$tmp/out"; then
-  fail "a worktree path starting with a dash is entered" \
+run_wrapper feat/x1 git feat-x1 origin/main origin "" create agent "/brainstorming"
+if [ -e "$tmp/git-words" ]; then
+  fail "an empty path asks git for nothing" "git was given: $(cat "$tmp/git-words")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out" || ! grep -qx "shell pwd: $start" "$tmp/out"; then
+  fail "an empty path starts no agent and still leaves a shell" \
     "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
-# A path worktrunk reported but the shell cannot enter -- the worktree going away
-# between the switch and the cd. The agent must not run there either, and the
-# pane still gets its shell, in the tab's directory.
 ran=$((ran + 1))
-TEST_WT_PATH=/nonexistent/nope run_wrapper feat/x1 @ "" "" agent "/brainstorming"
-if [ "$status" -ne 0 ]; then
-  fail "a worktree that cannot be entered still leaves a shell" \
-    "exit $status: $(cat "$tmp/err")"
+if ! grep -q 'rex-config:' "$tmp/err" || ! grep -q 'feat/x1' "$tmp/err"; then
+  fail "an empty path is named as the caller's mistake, with the branch" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+# A mode that is neither create nor attach: a caller bug, refused by name like
+# the two above rather than quietly treated as an attach -- an attach would put an
+# existing branch in a directory nobody asked for.
+dest=$tmp/bad-mode
+rm -rf -- "$dest"
+ran=$((ran + 1))
+run_wrapper feat/x1 git feat-x1 origin/main origin "$dest" switch agent "/brainstorming"
+# The refusal above runs before the fetch, so git is asked nothing at all: the
+# stand-in's record is not even created, and that is the assertion. Reading the
+# record with `grep` and a hidden stderr passed whether or not the file was
+# there -- an emptied record, or one kept from an earlier case, said nothing --
+# so the whole file is what is checked, and its presence fails.
+if [ -e "$tmp/git-words" ]; then
+  fail "an unrecognised mode is refused before git is asked anything" \
+    "git was given: $(cat "$tmp/git-words")"
 fi
 
 ran=$((ran + 1))
-if grep -q "agent pwd" "$tmp/out"; then
-  fail "a worktree that cannot be entered never starts the agent" \
-    "output: $(cat "$tmp/out")"
+if grep -q "agent pwd" "$tmp/out" || ! grep -qx "shell pwd: $start" "$tmp/out"; then
+  fail "an unrecognised mode starts no agent and still leaves a shell" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
 ran=$((ran + 1))
+if ! grep -qxF 'rex-config: switch is not create or attach; feat/x1 was not created' \
+  "$tmp/err"; then
+  fail "an unrecognised mode is refused by name" "stderr: $(cat "$tmp/err")"
+fi
+
+# A create that answered success while the directory is not there -- the shape a
+# race leaves, and the one thing `cd` can still fail on: the agent must not run
+# anywhere else, and the pane still gets its shell, in the tab's directory.
+dest=$tmp/blocked/work
+rm -rf -- "$tmp/blocked"
+: >"$tmp/blocked"
+ran=$((ran + 1))
+run_wrapper feat/x1 git feat-x1 "" "" "$dest" create agent "/brainstorming"
 if ! grep -q "could not enter" "$tmp/err" || ! grep -qx "shell pwd: $start" "$tmp/out"; then
-  fail "a worktree that cannot be entered is named, and the shell stays put" \
+  fail "a directory that cannot be entered is named, and the shell stays put" \
     "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
-# A caller that sends too few parameters: `shift 4` on a short list is fatal in a
-# non-interactive shell (dash exits outright), which would kill the pane with no
-# shell at all. The wrapper says which words are missing -- all four, so a caller
-# that sent three learns about the fourth -- and opens the shell anyway.
-for run_shell in $shells; do
-  shell_name=${run_shell##*/}
-  ran=$((ran + 1))
-  (
-    cd "$start" || exit 1
-    SHELL=$tmp/shell PATH=$bin:$PATH
-    export SHELL PATH
-    "$run_shell" -c "$script" sh feat/x1
-  ) >"$tmp/out" 2>"$tmp/err" </dev/null
-  status=$?
-  if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $start" "$tmp/out"; then
-    fail "too few parameters still leave a shell ($shell_name)" \
-      "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
-  fi
-
-  ran=$((ran + 1))
-  if ! grep -q 'branch, base, remote and worktree' "$tmp/err"; then
-    fail "too few parameters name all four words ($shell_name)" \
-      "stderr: $(cat "$tmp/err")"
-  fi
-done
-
-# $SHELL naming a program that is not installed: exec'ing it would leave the pane
-# dead with exit 127, so the plain sh is the fallback. That sh is not a stub, so
-# it is given a command on stdin: it reads it once it has started.
 ran=$((ran + 1))
-cat >"$tmp/fallback" <<'EOF'
-printf 'fallback shell pwd: %s\n' "$PWD"
-EOF
-TEST_SHELL=/nonexistent/shell STDIN_FROM=$tmp/fallback run_wrapper feat/x1 "" "" "" agent "/brainstorming"
-if [ "$status" -ne 0 ] || ! grep -qx "fallback shell pwd: $worktree" "$tmp/out"; then
-  fail "a missing \$SHELL falls back to /bin/sh in the worktree" \
-    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+if grep -q "agent pwd" "$tmp/out"; then
+  fail "a directory that cannot be entered never starts the agent" \
+    "output: $(cat "$tmp/out")"
 fi
 
-# The answer is data: a branch and a prompt full of shell syntax reach worktrunk
-# and the agent as themselves, and none of it is executed.
+# The answer is data: a branch and a prompt full of shell syntax reach git and
+# the agent as themselves, and none of it is executed.
+dest=$tmp/inject
+rm -rf -- "$dest"
 ran=$((ran + 1))
-run_wrapper 'feat/x$(id);echo pwned' "" "" "" agent 'p "quotes" $(id) `id`;echo pwned'
-if grep -qx "agent arg: p \"quotes\" \$(id) \`id\`;echo pwned" "$tmp/out" \
-  && [ "$(sed -n 3p "$tmp/wt-words")" = 'feat/x$(id);echo pwned' ] \
+run_wrapper 'feat/x$(id);echo pwned' git feat-x1 "" "" "$dest" create agent \
+  'p "quotes" $(id) `id`;echo pwned'
+if grep -qxF "agent arg: p \"quotes\" \$(id) \`id\`;echo pwned" "$tmp/out" \
+  && grep -qxF -- 'feat/x$(id);echo pwned' "$tmp/git-words" \
   && ! grep -q '^pwned$' "$tmp/out" "$tmp/err"; then
   :
 else
   fail "the branch and the prompt are arguments, not program text" \
-    "words: $(cat "$tmp/wt-words") output: $(cat "$tmp/out")"
+    "words: $(cat "$tmp/git-words") output: $(cat "$tmp/out")"
 fi
 
 # The words the tab really gets, built by the module rather than written out by
@@ -502,9 +590,10 @@ fi
 # empty string comes back as an empty line, which is exactly how the wrapper
 # needs to receive it.
 build_tab_words() {
-  init="$PWD/init.lua" want_blank=$1 want_prompt=$2 lua -e '
+  init="$PWD/init.lua" want_blank=$1 want_prompt=$2 want_path=$3 lua -e '
     local M = dofile(os.getenv("init"))
-    local args = { branch = "feat/x1", agent = "agent",
+    local args = { branch = "feat/x1", agent = "agent", vcs = "git",
+      name = "feat-x1", path = os.getenv("want_path"), create = true,
       prompt = os.getenv("want_prompt") }
     if os.getenv("want_blank") == "1" then args.blank = true end
     local argv = M.new_tab_argv("proj", args)
@@ -516,9 +605,11 @@ build_tab_words() {
 # it was typed. The guard is new_tab_argv's -- one leading space, not two -- and
 # this runs the argv it built, so the guard is proven across the whole trip:
 # builder, wrapper, exec, agent.
+dest=$tmp/dash-prompt
+rm -rf -- "$dest"
 tab_words=()
 while IFS= read -r word; do tab_words[${#tab_words[@]}]=$word; done \
-  < <(build_tab_words 0 -hello)
+  < <(build_tab_words 0 -hello "$dest")
 ran=$((ran + 1))
 run_wrapper "${tab_words[@]}"
 if [ "$status" -ne 0 ]; then
@@ -536,12 +627,14 @@ fi
 
 # The blank answer, end to end: no prompt parameter at all, so the agent starts
 # bare rather than with an empty argument -- and the pane still ends in a shell.
+dest=$tmp/blank
+rm -rf -- "$dest"
 tab_words=()
 while IFS= read -r word; do tab_words[${#tab_words[@]}]=$word; done \
-  < <(build_tab_words 1 hello)
+  < <(build_tab_words 1 hello "$dest")
 ran=$((ran + 1))
 run_wrapper "${tab_words[@]}"
-if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $worktree" "$tmp/out"; then
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $dest" "$tmp/out"; then
   fail "a blank answer still starts the agent and leaves a shell" \
     "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
@@ -560,18 +653,20 @@ fi
 # terminal does, so the INT can be sent to the group; the agent touches $tmp/ready
 # once it is running, so the signal arrives while it is.
 interrupt_run() {
-  local agent_name=$1
-  shift
+  local agent_name=$1 dest=$2
+  shift 2
+  rm -rf -- "$dest"
   rm -f "$tmp/ready" "$tmp/got-int" "$tmp/no-group"
   (
     cd "$start" || exit 1
     set -m
     PATH=${WRAPPER_PATH:-$bin:$PATH}
     SHELL=$tmp/shell
-    WT_WORDS=$tmp/wt-words WT_PATH=$worktree WT_FAIL=0
+    GIT_WORDS=$tmp/git-words GIT_ENV=$tmp/git-env GIT_EXIT=0
     READY=$tmp/ready GOT_INT=$tmp/got-int
-    export PATH SHELL WT_WORDS WT_PATH WT_FAIL READY GOT_INT
-    "${RUN_SHELL:-$sh_bin}" -c "$script" sh 0 feat/x1 "" "" "$agent_name" "$@" &
+    export PATH SHELL GIT_WORDS GIT_ENV GIT_EXIT READY GOT_INT
+    "${RUN_SHELL:-$sh_bin}" -c "$script" sh \
+      feat/x1 git feat-x1 "" "" "$dest" create "$agent_name" "$@" &
     local child=$! waited=0
     while [ ! -e "$tmp/ready" ] && [ "$waited" -lt 100 ]; do
       sleep 0.1
@@ -597,9 +692,9 @@ interrupt_run() {
 # or, worse, to pass because the run finished some other way -- so the delivery
 # is asserted by name before they look at the result.
 interrupt() {
-  local agent_name=$1
-  shift
-  interrupt_run "$agent_name" "$@"
+  local agent_name=$1 dest=$2
+  shift 2
+  interrupt_run "$agent_name" "$dest" "$@"
   ran=$((ran + 1))
   if [ -e "$tmp/no-group" ]; then
     fail "the ^C reaches the whole process group ($agent_name, ${RUN_SHELL:-$sh_bin})" \
@@ -610,33 +705,38 @@ interrupt() {
 for run_shell in $shells; do
   shell_name=${run_shell##*/}
 
+  dest=$tmp/int-killed-$shell_name
   ran=$((ran + 1))
-  RUN_SHELL=$run_shell interrupt agent-killed "/brainstorming"
-  if ! grep -qx "shell pwd: $worktree" "$tmp/out"; then
+  RUN_SHELL=$run_shell interrupt agent-killed "$dest" "/brainstorming"
+  if ! grep -qx "shell pwd: $dest" "$tmp/out"; then
     fail "a ^C that kills the agent still leaves the shell ($shell_name)" \
       "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
   fi
 
+  dest=$tmp/int-trapping-$shell_name
   ran=$((ran + 1))
-  RUN_SHELL=$run_shell interrupt agent-trapping "/brainstorming"
+  RUN_SHELL=$run_shell interrupt agent-trapping "$dest" "/brainstorming"
   if [ ! -e "$tmp/got-int" ]; then
     fail "the ^C reaches the agent itself ($shell_name)" \
       "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
   fi
 
   ran=$((ran + 1))
-  if ! grep -qx "shell pwd: $worktree" "$tmp/out"; then
+  if ! grep -qx "shell pwd: $dest" "$tmp/out"; then
     fail "a ^C the agent catches still leaves the shell ($shell_name)" \
       "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
   fi
 done
-# No agent: the picker's "none". The pane is the worktree and a login shell, and
-# the prompt -- which has nowhere to go -- is printed above that shell rather
+
+# No agent: the picker's "none". The pane is the new directory and a login shell,
+# and the prompt -- which has nowhere to go -- is printed above that shell rather
 # than disappearing with the float that collected it.
+dest=$tmp/no-agent
+rm -rf -- "$dest"
 ran=$((ran + 1))
-run_wrapper feat/x1 "" "" "" "" "look before you leap"
-if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $worktree" "$tmp/out"; then
-  fail "no agent still lands in a shell in the worktree" \
+run_wrapper feat/x1 git feat-x1 origin/main origin "$dest" create "" "look before you leap"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $dest" "$tmp/out"; then
+  fail "no agent still lands in a shell in the new directory" \
     "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
@@ -652,43 +752,457 @@ if ! grep -q 'no agent started; the prompt is:' "$tmp/err" \
     "stderr: $(cat "$tmp/err")"
 fi
 
-# The switch is worktrunk's, not the agent's, so a create still happens -- and
-# with no agent there is no agent's arguments to give to anyone.
+# The create is the wrapper's, not the agent's, so a create still happens with no
+# agent asked for.
+dest=$tmp/no-agent-create
+rm -rf -- "$dest"
 ran=$((ran + 1))
-run_wrapper feat/x1 @ "" "" "" "p"
-printf 'switch\n--create\nfeat/x1\n--base\n@\n--no-cd\n--format=json\n' >"$tmp/want"
-if ! diff -u "$tmp/want" "$tmp/wt-words"; then
-  fail "no agent still asks worktrunk to create the branch from the base"
+run_wrapper feat/x1 git feat-x1 origin/main origin "$dest" create "" "p"
+printf 'fetch\n--quiet\norigin\nworktree\nadd\n-b\nfeat/x1\n%s\norigin/main\n' \
+  "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/git-words"; then
+  fail "no agent still asks git for the branch from the ref"
 fi
 
+# An empty prompt is nothing to say: the pane is the shell, with no line about a
+# prompt nobody wrote.
+dest=$tmp/no-prompt
+rm -rf -- "$dest"
 ran=$((ran + 1))
-if ! grep -qx "shell pwd: $worktree" "$tmp/out"; then
-  fail "a create with no agent still ends in a shell" \
-    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
-fi
-
-# An empty prompt is nothing to say: the pane is the shell, with no line about
-# a prompt nobody wrote.
-ran=$((ran + 1))
-run_wrapper feat/x1 "" "" "" "" ""
-if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $worktree" "$tmp/out"; then
+run_wrapper feat/x1 git feat-x1 "" "" "$dest" create "" ""
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $dest" "$tmp/out"; then
   fail "no agent and no prompt still lands in the shell" \
     "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 elif grep -q 'the prompt is:' "$tmp/err"; then
   fail "an empty prompt is not announced" "stderr: $(cat "$tmp/err")"
 fi
 
-# A switch that fails with no agent names what is not started: "not starting "
+# A failed create with no agent names what is not started: "not starting "
 # followed by nothing is not a sentence.
+dest=$tmp/failed-no-agent
+rm -rf -- "$dest"
 ran=$((ran + 1))
-WT_FAIL=1 run_wrapper nope/nothing @ "" "" "" "/brainstorming"
-if ! grep -q 'wt switch nope/nothing failed' "$tmp/err"; then
-  fail "a failed switch with no agent says why" "stderr: $(cat "$tmp/err")"
-elif ! grep -q 'not starting an agent' "$tmp/err"; then
-  fail "a failed switch with no agent names what is not started" \
+GIT_EXIT=1 run_wrapper feat/x1 git feat-x1 "" "" "$dest" create "" "/brainstorming"
+if ! grep -q 'not starting an agent' "$tmp/err"; then
+  fail "a failed create with no agent names what is not started" \
     "stderr: $(cat "$tmp/err")"
 fi
 
+# A caller that sends too few parameters: a `shift` past the end of a short list
+# is fatal in a non-interactive shell (dash exits outright), which would kill the
+# pane with no shell at all. The wrapper says which words are missing -- all
+# eight, so a caller that sent seven learns about the eighth -- and opens the
+# shell anyway.
+#
+# It is run twice on every sh: once with a single word, and once with exactly the
+# seven values and no agent word. The second is the boundary the guard and the
+# shift have to agree on -- `[ "$#" -lt 8 ]` must refuse what `shift 7` would
+# then survive -- so a guard that drifted to seven, or a shift that drifted to
+# eight, is caught here rather than in a pane.
+short_parameters() {
+  local label=$1
+  shift
+  local run_shell shell_name
+  for run_shell in $shells; do
+    shell_name=${run_shell##*/}
+    ran=$((ran + 1))
+    (
+      cd "$start" || exit 1
+      SHELL=$tmp/shell PATH=$bin:$PATH
+      export SHELL PATH
+      "$run_shell" -c "$script" sh "$@"
+    ) >"$tmp/out" 2>"$tmp/err" </dev/null
+    status=$?
+    if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $start" "$tmp/out"; then
+      fail "$label still leaves a shell ($shell_name)" \
+        "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+    fi
+
+    ran=$((ran + 1))
+    if ! grep -q 'branch, vcs, name, ref, remote, path, mode and agent' "$tmp/err"; then
+      fail "$label names all eight words ($shell_name)" \
+        "stderr: $(cat "$tmp/err")"
+    fi
+  done
+}
+
+short_parameters "one parameter" feat/x1
+short_parameters "the seven values and no agent" \
+  feat/x1 git feat-x1 "" "" "$tmp/seven-words" create
+
+# $SHELL naming a program that is not installed: exec'ing it would leave the pane
+# dead with exit 127, so the plain sh is the fallback. That sh is not a stub, so
+# it is given a command on stdin: it reads it once it has started.
+dest=$tmp/fallback-dest
+rm -rf -- "$dest"
+ran=$((ran + 1))
+cat >"$tmp/fallback-commands" <<'EOF'
+printf 'fallback shell pwd: %s\n' "$PWD"
+EOF
+TEST_SHELL=/nonexistent/shell STDIN_FROM=$tmp/fallback-commands run_wrapper \
+  feat/x1 git feat-x1 "" "" "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "fallback shell pwd: $dest" "$tmp/out"; then
+  fail "a missing \$SHELL falls back to /bin/sh in the new directory" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+# A vcs this tab cannot create: nothing is mutated, the one line names the
+# branch and the vcs, no agent starts, and the shell still opens in the tab's
+# directory. jj is not that word any more -- it has a create of its own below --
+# so this names a vcs the flow does not detect at all.
+dest=$tmp/cvs
+rm -rf -- "$dest"
+ran=$((ran + 1))
+run_wrapper feat/x1 cvs feat-x1 main origin "$dest" create agent "/brainstorming"
+if [ -e "$tmp/git-words" ]; then
+  fail "nothing runs git in a project this tab does not create" \
+    "git was given: $(cat "$tmp/git-words")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out" || ! grep -qx "shell pwd: $start" "$tmp/out"; then
+  fail "a vcs this tab does not create starts no agent and still leaves a shell" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -qxF 'rex-config: creating a checkout for feat/x1 in a cvs checkout is not in this tab yet; feat/x1 was not created' \
+  "$tmp/err"; then
+  fail "an unsupported vcs names the branch and the vcs" "stderr: $(cat "$tmp/err")"
+fi
+
+# jj, for real. A colocated repo of the shape this flow works in: a git clone
+# with one commit on main and jj's repo on top of it, so `main` is a bookmark and
+# the working copy is jj's. Each case gets its own repo, because a workspace name
+# is unique within one, and a case that shared a repo would depend on the case
+# that ran before it.
+jj_fixture() {
+  local repo=$1
+  rm -rf -- "$repo"
+  mkdir -p -- "$repo"
+  git init -q -b main "$repo"
+  printf 'one\n' >"$repo/main.txt"
+  git -C "$repo" add main.txt
+  git -C "$repo" -c user.name="rex-config test" \
+    -c user.email="test@rex-config.invalid" commit -qm one
+  ( cd -- "$repo" && "$jj_real" git init --colocate ) >/dev/null 2>&1
+  ran=$((ran + 1))
+  if [ ! -d "$repo/.jj" ] || [ ! -d "$repo/.git" ]; then
+    fail "the jj fixture at $repo is a colocated repo" \
+      "jj git init --colocate left no .jj beside the .git"
+  fi
+}
+
+# The words jj was given, for a failure message: one per line reads badly there,
+# so they are joined.
+jj_words() {
+  if [ -s "$tmp/jj-words" ]; then
+    tr '\n' ' ' <"$tmp/jj-words"
+  else
+    printf '(jj was given nothing)'
+  fi
+}
+
+# The create, against a real jj: the workspace is registered under the sanitized
+# directory name rather than the branch, it starts at the ref, and the bookmark
+# that names the branch is made inside it -- on the empty commit the workspace's
+# working copy is, which is what `-r @` says.
+dest=$tmp/jj-create-wt
+jj_fixture "$tmp/jj-create"
+
+ran=$((ran + 1))
+RUN_DIR=$tmp/jj-create WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ]; then
+  fail "a jj create run finishes" "exit $status: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+printf 'workspace\nadd\n--colocate\n--name\nfeat-x1\n%s\n-r\nmain\nbookmark\ncreate\nfeat/x1\n-r\n@\n' \
+  "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/jj-words"; then
+  fail "a jj create adds a workspace under the sanitized name, then names the branch in it"
+fi
+# The bookmark is on the workspace's own empty commit, not on the main
+# checkout's -- `-r @` run from the wrong directory would name the branch all
+# the same, because bookmarks belong to the repo rather than the workspace, so
+# what is compared is the commit each one is at.
+ran=$((ran + 1))
+bookmarked=$( cd -- "$dest" && "$jj_real" log --no-graph -r feat/x1 -T 'commit_id' 2>/dev/null )
+workspace_at=$( cd -- "$dest" && "$jj_real" log --no-graph -r @ -T 'commit_id' 2>/dev/null )
+if [ -z "$bookmarked" ] || [ "$bookmarked" != "$workspace_at" ]; then
+  fail "the branch is named on the new workspace's own working copy" \
+    "feat/x1 is at ${bookmarked:-nothing}, the workspace's @ is at ${workspace_at:-nothing}"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "the agent runs in the jj workspace" "output: $(cat "$tmp/out")"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "shell pwd: $dest" "$tmp/out"; then
+  fail "the shell lands in the jj workspace" "output: $(cat "$tmp/out")"
+fi
+
+# The wrapper asks git for nothing at all in a jj checkout. jj itself calls git
+# for the colocated worktree it makes -- `worktree add --orphan -b
+# jj-worktree-<hash> ...` -- which is jj's business rather than this tab's, so
+# the claim is read off the words that could only be the wrapper's: a fetch, or a
+# create naming the branch.
+ran=$((ran + 1))
+if [ -e "$tmp/git-words" ] && grep -qx 'fetch' "$tmp/git-words"; then
+  fail "a jj checkout is never fetched with git" \
+    "git was given: $(tr '\n' ' ' <"$tmp/git-words")"
+fi
+
+ran=$((ran + 1))
+if [ -e "$tmp/git-words" ] && grep -qxF -- 'feat/x1' "$tmp/git-words"; then
+  fail "a jj checkout never adds a git worktree for the branch" \
+    "git was given: $(tr '\n' ' ' <"$tmp/git-words")"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 0 ]; then
+  fail "a jj create says nothing of its own" "stderr: $(cat "$tmp/err")"
+fi
+
+# No ref: an empty parameter is the base checkout's HEAD, so the create is sent
+# no -r word at all -- not an empty one, which would ask jj for a revision nobody
+# named -- and the bookmark still names the workspace's own commit.
+dest=$tmp/jj-noref-wt
+jj_fixture "$tmp/jj-noref"
+
+ran=$((ran + 1))
+RUN_DIR=$tmp/jj-noref WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 "" "" "$dest" create agent "/brainstorming"
+printf 'workspace\nadd\n--colocate\n--name\nfeat-x1\n%s\nbookmark\ncreate\nfeat/x1\n-r\n@\n' \
+  "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/jj-words"; then
+  fail "a jj create with no ref sends no -r word, and still names the branch"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "a jj create with no ref still starts the agent in the new workspace" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+# A fetch that fails in a jj checkout is the same bargain as git's: one line says
+# the ref is as it was, and the workspace and its bookmark are made anyway.
+dest=$tmp/jj-fetch-failed-wt
+jj_fixture "$tmp/jj-fetch-failed"
+
+ran=$((ran + 1))
+FETCH_FAIL=1 RUN_DIR=$tmp/jj-fetch-failed WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main origin "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $dest" "$tmp/out"; then
+  fail "a failed jj fetch still leaves a shell in the new workspace" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -qxF 'rex-config: could not fetch origin; feat/x1 starts from main as it is' "$tmp/err"; then
+  fail "a failed jj fetch names the remote, the branch and the ref" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed jj fetch says exactly one rex-config line" "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+printf 'git\nfetch\n--remote\norigin\nworkspace\nadd\n--colocate\n--name\nfeat-x1\n%s\n-r\nmain\nbookmark\ncreate\nfeat/x1\n-r\n@\n' \
+  "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/jj-words"; then
+  fail "a failed jj fetch does not stop the workspace or its bookmark"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "a failed jj fetch does not stop the agent" "output: $(cat "$tmp/out")"
+fi
+
+# A workspace add that fails: jj has said why on the pane, no agent is started,
+# no bookmark is attempted -- there is no workspace to name one in -- and the one
+# line names the branch, the path and the step that failed. That step is jj's, so
+# the line names jj's command rather than git's.
+dest=$tmp/jj-add-failed-wt
+jj_fixture "$tmp/jj-add-failed"
+
+ran=$((ran + 1))
+ADD_FAIL=1 RUN_DIR=$tmp/jj-add-failed WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $tmp/jj-add-failed" "$tmp/out"; then
+  fail "a failed jj workspace add still leaves a shell in the tab's directory" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out"; then
+  fail "a failed jj workspace add never starts the agent" "output: $(cat "$tmp/out")"
+fi
+
+ran=$((ran + 1))
+if grep -qx 'bookmark' "$tmp/jj-words"; then
+  fail "a failed jj workspace add asks jj for no bookmark" "jj was given: $(jj_words)"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed jj workspace add says exactly one rex-config line" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -qxF "rex-config: could not create feat/x1 at $dest (jj workspace add exited 1); not starting agent" \
+  "$tmp/err"; then
+  fail "a failed jj workspace add names the branch, the path and the step" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -q 'jj err: workspace add' "$tmp/err"; then
+  fail "a failed jj workspace add leaves jj's own words on the pane" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+# The workspace was made and only the bookmark is missing, so the one line has to
+# name the workspace that now exists and the command that finishes the job: what
+# is left to do is one command, and the person reading it can run it.
+#
+# That command is `jj bookmark set`, not a second `create`: the failure this step
+# really meets is a bookmark that already exists -- the branch was made somewhere
+# else -- and there `jj bookmark create` exits 1 again with "Bookmark already
+# exists", while `set` moves it to the new workspace's commit. A reader who runs
+# the line's command finishes the job instead of meeting the same error twice.
+dest=$tmp/jj-bookmark-failed-wt
+jj_fixture "$tmp/jj-bookmark-failed"
+
+ran=$((ran + 1))
+BOOKMARK_FAIL=1 RUN_DIR=$tmp/jj-bookmark-failed WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $tmp/jj-bookmark-failed" "$tmp/out"; then
+  fail "a failed jj bookmark still leaves a shell" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out"; then
+  fail "a failed jj bookmark never starts the agent" "output: $(cat "$tmp/out")"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed jj bookmark says exactly one rex-config line" "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+unfinished="rex-config: could not name feat/x1 in the workspace at $dest (jj bookmark create exited 1); the workspace exists, so run \"jj bookmark set feat/x1 -r @\" there to finish the job; not starting agent"
+if ! grep -qxF "$unfinished" "$tmp/err"; then
+  fail "a failed jj bookmark names the workspace that exists and the command that finishes the job" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if [ ! -d "$dest" ]; then
+  fail "a failed jj bookmark leaves the workspace the line names" "$dest is not there"
+fi
+
+# The workspace going away between the create and the bookmark: the one thing the
+# bookmark step's own `cd` can still fail on, and not the same failure as jj
+# saying no. The line names the path it could not enter rather than blaming jj,
+# and its remedy cannot promise the workspace is there.
+dest=$tmp/jj-vanished-wt
+jj_fixture "$tmp/jj-vanished"
+
+ran=$((ran + 1))
+VANISH=1 RUN_DIR=$tmp/jj-vanished WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $tmp/jj-vanished" "$tmp/out"; then
+  fail "a workspace that is gone before the bookmark still leaves a shell" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out"; then
+  fail "a workspace that is gone before the bookmark never starts the agent" \
+    "output: $(cat "$tmp/out")"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a workspace that is gone before the bookmark says exactly one rex-config line" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+gone="rex-config: could not enter $dest to name feat/x1; if the workspace is there, run \"jj bookmark set feat/x1 -r @\" in it to finish the job; not starting agent"
+if ! grep -qxF "$gone" "$tmp/err"; then
+  fail "a workspace that is gone before the bookmark names the path, not jj" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+# The same failure with no stand-in at all: the branch is already a bookmark, so
+# real jj refuses `bookmark create` with "Bookmark already exists" and the line
+# above is what a person sees. Then the command that line names is run here, so
+# the remedy is not just plausibly right: `jj bookmark set` names the workspace's
+# own commit, which `jj bookmark create` could not do a second time.
+dest=$tmp/jj-bookmark-taken-wt
+jj_fixture "$tmp/jj-bookmark-taken"
+( cd -- "$tmp/jj-bookmark-taken" && "$jj_real" bookmark create feat/x1 -r main ) >/dev/null 2>&1
+
+ran=$((ran + 1))
+RUN_DIR=$tmp/jj-bookmark-taken WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+taken="rex-config: could not name feat/x1 in the workspace at $dest (jj bookmark create exited 1); the workspace exists, so run \"jj bookmark set feat/x1 -r @\" there to finish the job; not starting agent"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $tmp/jj-bookmark-taken" "$tmp/out"; then
+  fail "a branch that is already a bookmark still leaves a shell" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out" || ! grep -qxF "$taken" "$tmp/err"; then
+  fail "a branch that is already a bookmark says what to run, and starts no agent" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+( cd -- "$dest" && "$jj_real" bookmark set feat/x1 -r @ ) >/dev/null 2>&1
+named=$( cd -- "$dest" && "$jj_real" log --no-graph -r feat/x1 -T 'commit_id' 2>/dev/null )
+at=$( cd -- "$dest" && "$jj_real" log --no-graph -r @ -T 'commit_id' 2>/dev/null )
+if [ -z "$named" ] || [ "$named" != "$at" ]; then
+  fail "the command the line names really finishes the job" \
+    "feat/x1 is at ${named:-nothing}, the workspace's @ is at ${at:-nothing}"
+fi
+
+# An attach: the branch already exists, so the workspace starts from it and no
+# bookmark is made -- nothing is renamed, and the branch keeps the commit it has.
+dest=$tmp/jj-attach-wt
+jj_fixture "$tmp/jj-attach"
+( cd -- "$tmp/jj-attach" && "$jj_real" bookmark create feat/x1 -r main ) >/dev/null 2>&1
+
+ran=$((ran + 1))
+branch_at=$( cd -- "$tmp/jj-attach" && "$jj_real" log --no-graph -r feat/x1 -T 'commit_id' 2>/dev/null )
+if [ -z "$branch_at" ]; then
+  fail "the attach fixture has a branch to attach" \
+    "feat/x1 does not resolve in $tmp/jj-attach"
+fi
+
+ran=$((ran + 1))
+RUN_DIR=$tmp/jj-attach WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 feat/x1 "" "$dest" attach agent "/brainstorming"
+printf 'workspace\nadd\n--colocate\n--name\nfeat-x1\n%s\n-r\nfeat/x1\n' "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/jj-words"; then
+  fail "an attach adds the workspace from the branch, and names no bookmark"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "an attach starts the agent in the jj workspace" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
 
 if [ "$fails" -ne 0 ]; then
   printf '%d of %d assertions failed\n' "$fails" "$ran"

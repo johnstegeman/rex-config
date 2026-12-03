@@ -1,27 +1,28 @@
 #!/usr/bin/env bash
 # gclone: the fish function that clones an existing remote into the wrapper
-# shape -- bare .git at the wrapper, main created by worktrunk, beads recovered.
+# shape -- bare .git at the wrapper, main as a plain git worktree, beads
+# recovered.
 #
 # The end state this test holds gclone to:
 #
 #   <wrapper>/.git     a BARE repo whose origin is the remote
-#   <wrapper>/main     main's worktree, created by `wt switch main` (so the
-#                      project's post-start hooks run)
+#   <wrapper>/main     main's worktree, created by plain `git worktree add main
+#                      main`
 #   <wrapper>/.beads   a beads db recovered from the remote's refs/dolt/data
 #                      by `bd bootstrap`
 #   <wrapper>/         and no .jj anywhere, no setup worktree, no chore/setup
-#                      branch left behind
+#                      branch left behind, no hook file
 #
-# The function under test is the DEVELOPER's file: it lives in
-# ~/.config/fish/functions, it is not in this repo and it is not versioned. The
-# test reads it from ${GCLONE_FILE:-$HOME/.config/fish/functions/gclone.fish} and
-# FAILS -- it does not skip -- when it is not there, naming the path it wanted.
+# The function under test is a REPO file: it lives at fish/functions/gclone.fish,
+# versioned with the flow it serves and installed into ~/.config/fish/functions
+# by the README's install step. The test reads it from
+# ${GCLONE_FILE:-$PWD/fish/functions/gclone.fish} and FAILS -- it does not skip --
+# when it is not there, naming the path it wanted.
 #
 # What is real and what is a stand-in:
 #
-#   real     git, worktrunk (the whole point: `wt switch` must create the
-#            worktree and run the project's post-start hooks), fish, and the fish
-#            function itself
+#   real     git, fish, and the fish function itself (a worktree created with
+#            plain `git worktree add` is what the flow expects to find)
 #   stand-in bd, because a real bootstrap costs seconds and this file runs in the
 #            default `bash test/run.sh`. The stand-in records every call (cwd and
 #            arguments) and leaves the files bd leaves, so the shape assertions
@@ -41,8 +42,8 @@ cd "$(dirname "$0")/.." || exit 1
 fails=0
 ran=0
 # The physical path: on macOS /var is a symlink to /private/var, so the /var form
-# mktemp prints would never equal the paths git and worktrunk answer with, and
-# every path assertion below would fail for the wrong reason.
+# mktemp prints would never equal the paths git answers with, and every path
+# assertion below would fail for the wrong reason.
 tmp=$(cd "$(mktemp -d)" && pwd -P) || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
@@ -53,43 +54,21 @@ fail() {
     printf '  %s\n' "$2"
   fi
 }
-
-# hook_ran_since LOGROOT MARKER -> prints the log of a post-start hook worktrunk
-# ran after MARKER was touched, once one appears (up to ~5 s), else nothing.
-# Two reasons for looking rather than naming the file: post-start hooks are
-# BACKGROUNDED, so the log can land just after the command that triggered them
-# has returned; and worktrunk names the per-worktree log directory itself, so a
-# hard-coded path is a guess about its scheme rather than an assertion about the
-# hook.
-hook_ran_since() {
-  local i=0 log
-  while [ "$i" -lt 100 ]; do
-    log=$(find "$1" -path '*/post-start/copy.log' -newer "$2" -print 2>/dev/null | head -1)
-    if [ -n "$log" ]; then
-      printf '%s\n' "$log"
-      return 0
-    fi
-    sleep 0.05
-    i=$((i + 1))
-  done
-  return 1
-}
-
 # A missing tool is a broken machine, not a passing test: say so loudly rather
 # than letting the cases below pass for the wrong reason.
-for tool in fish git wt; do
+for tool in fish git; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     printf 'gclone_test: %s is required to run this test and is not on PATH\n' "$tool" >&2
     exit 1
   fi
 done
 
-export GCLONE_FILE=${GCLONE_FILE:-$HOME/.config/fish/functions/gclone.fish}
+export GCLONE_FILE=${GCLONE_FILE:-$PWD/fish/functions/gclone.fish}
 export HIJACK=$tmp/hijack
 if [ ! -f "$GCLONE_FILE" ]; then
   ran=$((ran + 1))
   fail "gclone.fish is missing" "$GCLONE_FILE"
-  printf '  the function is a developer file in ~/.config/fish/functions, not a repo file\n'
+  printf '  the recipe is a repo file at fish/functions/gclone.fish; install it with the README step\n'
   exit 1
 fi
 
@@ -115,7 +94,7 @@ case "$1" in
   bootstrap)
     # bootstrap recovers a database INTO a repository, and in the wrapper layout
     # that repository is the wrapper: the bare .git this worktree belongs to.
-    common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
+    common=$(git --no-optional-locks rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
       printf 'standin bd: not inside a git repository (%s)\n' "$PWD" >&2
       exit 1
     }
@@ -127,7 +106,7 @@ case "$1" in
     mkdir -p "$wrapper/.beads/embeddeddolt"
     printf '{\n  "database": "dolt",\n  "backend": "dolt",\n  "dolt_mode": "embedded",\n  "dolt_database": "beads"\n}\n' \
       >"$wrapper/.beads/metadata.json"
-    printf 'sync:\n    remote: "%s"\n' "$(git -C "$wrapper" config --get remote.origin.url)" \
+    printf 'sync:\n    remote: "%s"\n' "$(git -C "$wrapper" --no-optional-locks config --get remote.origin.url)" \
       >"$wrapper/.beads/config.yaml"
     ;;
   init)
@@ -135,7 +114,7 @@ case "$1" in
     mkdir -p "$PWD/.beads/embeddeddolt"
     printf '{\n  "database": "dolt",\n  "backend": "dolt",\n  "dolt_mode": "embedded",\n  "dolt_database": "beads"\n}\n' \
       >"$PWD/.beads/metadata.json"
-    printf 'sync:\n    remote: "%s"\n' "$(git config --get remote.origin.url)" \
+    printf 'sync:\n    remote: "%s"\n' "$(git --no-optional-locks config --get remote.origin.url)" \
       >"$PWD/.beads/config.yaml"
     ;;
 esac
@@ -160,14 +139,31 @@ function cd
 end
 FISH
 
+# worktrunk is gone from this flow, and this guard is what makes that a test
+# rather than a preference: `wt` is an executable that records the call and
+# refuses, so a recipe that still reached for worktrunk fails loudly instead of
+# quietly building the same directory another way. It models none of worktrunk's
+# behaviour -- there is nothing left to model.
+guards=$tmp/guards
+mkdir -p "$guards"
+export WT_LOG=$tmp/wt-log
+: >"$WT_LOG"
+cat >"$guards/wt" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$WT_LOG"
+printf 'wt: refused (the recipe builds the wrapper with plain git)\n' >&2
+exit 1
+STUB
+chmod +x "$guards/wt"
+export PATH=$guards:$PATH
+
 # run_gclone WORKDIR ARGS... ; stdout in $tmp/out, stderr in $tmp/err, and the
 # function's OWN exit status in $status -- which is part of the contract.
 #
 # `fish --no-config` because the developer's own config.fish activates mise and
 # rewrites the PATH; the function is sourced by path instead. Its own directory
-# goes on fish_function_path after the refusing `cd` above, and it is also where
-# `wt` (worktrunk's shell integration) is autoloaded from -- so the function runs
-# here in the namespace it really runs in. stdin is /dev/null
+# goes on fish_function_path after the refusing `cd` above, so the function is
+# found where it is installed. stdin is /dev/null
 # because bd detects a non-TTY and takes its non-interactive defaults; a pane with
 # nobody at the keyboard is that case too.
 run_gclone() {
@@ -180,9 +176,9 @@ run_gclone() {
 }
 
 # A real remote with real history: two commits on main, the second carrying the
-# files a wrapper's main worktree is expected to hold. The seed is a plain
-# `git init`, not an empty clone: an empty clone's branch name is whatever the
-# remote HEAD says, and the commits below want a branch they can name.
+# ignore rules a working copy carries. The seed is a plain `git init`, not an
+# empty clone: an empty clone's branch name is whatever the remote HEAD says, and
+# the commits below want a branch they can name.
 remote=$tmp/remote.git
 git init -q --bare -b main "$remote" || exit 1
 seed=$tmp/seed
@@ -191,26 +187,26 @@ git -C "$seed" remote add origin "$remote" || exit 1
 printf '# recovered\n' >"$seed/README.md"
 git -C "$seed" add . || exit 1
 git -C "$seed" -c user.name=t -c user.email=t@t commit -qm 'seed one: README' || exit 1
-mkdir -p "$seed/.config"
-printf '%s\n' \
-  '[post-start]' \
-  'copy = "wt step copy-ignored --require-include"' \
-  >"$seed/.config/wt.toml"
 printf '%s\n' .env .worktrees/ .beads/ >"$seed/.gitignore"
-printf '%s\n' '.env*' >"$seed/.worktreeinclude"
 git -C "$seed" add . || exit 1
-git -C "$seed" -c user.name=t -c user.email=t@t commit -qm 'seed two: hooks and ignore' || exit 1
+git -C "$seed" -c user.name=t -c user.email=t@t commit -qm 'seed two: ignore rules' || exit 1
 git -C "$seed" push -q -u origin main || exit 1
-tip=$(git -C "$seed" rev-parse HEAD)
+tip=$(git -C "$seed" --no-optional-locks rev-parse HEAD)
 
 # The wrapper under test, built the way a clone is: from $tmp, into a directory
-# that does not exist yet. The marker is what "a hook ran during this gclone"
-# is measured against below.
-touch "$tmp/marker"
+# that does not exist yet.
 run_gclone "$tmp" "$remote" w
 ran=$((ran + 1))
 if [ "$status" -ne 0 ]; then
   fail "gclone exits 0 for an existing remote" "exit $status: $(cat "$tmp/err")$(cat "$tmp/out")"
+fi
+
+# Nothing above reached for worktrunk: the guard refuses it, so a call would have
+# failed that run and is recorded here either way.
+ran=$((ran + 1))
+if [ -s "$WT_LOG" ]; then
+  fail "gclone builds the wrapper with plain git, calling no worktrunk" \
+    "wt was called: [$(paste -sd';' "$WT_LOG")]"
 fi
 
 # 1. A BARE .git at the wrapper, pointing at the remote, and no jj repo anywhere.
@@ -219,11 +215,11 @@ fi
 ran=$((ran + 1))
 if [ ! -d "$tmp/w/.git" ]; then
   fail "the wrapper holds .git" "no $tmp/w/.git"
-elif [ "$(git -C "$tmp/w" rev-parse --is-bare-repository 2>&1)" != true ]; then
-  fail "the wrapper's .git is bare" "git says: $(git -C "$tmp/w" rev-parse --is-bare-repository 2>&1)"
+elif [ "$(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != true ]; then
+  fail "the wrapper's .git is bare" "git says: $(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)"
 fi
 ran=$((ran + 1))
-origin=$(git -C "$tmp/w" config --get remote.origin.url 2>/dev/null)
+origin=$(git -C "$tmp/w" --no-optional-locks config --get remote.origin.url 2>/dev/null)
 if [ "$origin" != "$remote" ]; then
   fail "the wrapper's origin is the remote" "origin: [$origin]"
 fi
@@ -236,7 +232,7 @@ fi
 # 2. main's worktree, and ONLY main's: the setup worktree gclone makes to run
 #    bootstrap in is gone, and so is its branch.
 ran=$((ran + 1))
-worktrees=$(git -C "$tmp/w" worktree list --porcelain 2>/dev/null)
+worktrees=$(git -C "$tmp/w" --no-optional-locks worktree list --porcelain 2>/dev/null)
 if ! grep -Fxq "worktree $tmp/w/main" <<<"$worktrees"; then
   fail "main is a registered worktree at <wrapper>/main" "$worktrees"
 fi
@@ -249,19 +245,27 @@ registrations=$(grep -c '^worktree ' <<<"$worktrees")
 if [ "$registrations" -ne 2 ]; then
   fail "the wrapper registers the bare repo and main, nothing else" "$worktrees"
 fi
+# main is a worktree of THIS bare repo, registered from the wrapper root: the
+# gitfile git writes names the wrapper's .git, which is what "created by plain
+# git" means to everything that reads the wrapper later.
+ran=$((ran + 1))
+main_gitfile=$(cat "$tmp/w/main/.git" 2>/dev/null)
+if [ "$main_gitfile" != "gitdir: $tmp/w/.git/worktrees/main" ]; then
+  fail "main is the wrapper's own worktree" "main/.git says: [$main_gitfile]"
+fi
 ran=$((ran + 1))
 if [ -e "$tmp/w/setup" ]; then
   fail "the setup worktree is removed" "$tmp/w/setup still exists"
 fi
 ran=$((ran + 1))
-setup_branch=$(git -C "$tmp/w" branch --list chore/setup 2>/dev/null)
+setup_branch=$(git -C "$tmp/w" --no-optional-locks branch --list chore/setup 2>/dev/null)
 if [ -n "$setup_branch" ]; then
   fail "the setup branch is deleted" "[$setup_branch]"
 fi
 
 # 3. The history actually arrived, and it is the remote's.
 ran=$((ran + 1))
-main_head=$(git -C "$tmp/w/main" rev-parse HEAD 2>/dev/null)
+main_head=$(git -C "$tmp/w/main" --no-optional-locks rev-parse HEAD 2>/dev/null)
 if [ "$main_head" != "$tip" ]; then
   fail "main sits on the remote's tip" "main: $main_head, remote: $tip"
 fi
@@ -271,28 +275,22 @@ if [ ! -f "$tmp/w/main/README.md" ]; then
 fi
 # ... and main tracks origin/main, so a later pull has something to pull from.
 ran=$((ran + 1))
-upstream=$(git -C "$tmp/w/main" rev-parse --abbrev-ref 'main@{upstream}' 2>/dev/null)
+upstream=$(git -C "$tmp/w/main" --no-optional-locks rev-parse --abbrev-ref 'main@{upstream}' 2>/dev/null)
 if [ "$upstream" != 'origin/main' ]; then
   fail "main tracks origin/main" "upstream: [$upstream]"
 fi
 
-# 4. The project's hooks arrived with the clone, AND RAN: worktrunk created the
-#    worktree, which is the whole reason gclone switches with `wt` instead of
-#    `git worktree add` -- that call is what reads the hook table and runs it.
-#    worktrunk logs each hook it runs inside the bare .git; post-start is
-#    backgrounded, hence the wait.
+# 4. No hook file and no worktrunk state anywhere in the wrapper: gclone seeds
+#    nothing (the flow runs no setup of its own), and the files come from the
+#    remote -- which carries no hook file either.
 ran=$((ran + 1))
-if [ ! -f "$tmp/w/main/.config/wt.toml" ]; then
-  fail "main carries the cloned hook config" "no $tmp/w/main/.config/wt.toml"
+hook_files=$(find "$tmp/w" \( -name wt.toml -o -name .worktreeinclude \) -print 2>/dev/null)
+if [ -n "$hook_files" ]; then
+  fail "the wrapper carries no hook file" "$hook_files"
 fi
 ran=$((ran + 1))
-if ! grep -Fxq 'copy = "wt step copy-ignored --require-include"' "$tmp/w/main/.config/wt.toml" 2>/dev/null; then
-  fail "the hook config is the cloned one" "$(cat "$tmp/w/main/.config/wt.toml" 2>&1)"
-fi
-ran=$((ran + 1))
-if ! hook_ran_since "$tmp/w/.git/wt/logs" "$tmp/marker" >/dev/null; then
-  fail "worktrunk ran the cloned post-start hook" \
-    "no post-start log under $tmp/w/.git/wt/logs"
+if [ -e "$tmp/w/.git/wt" ]; then
+  fail "nothing in the wrapper is worktrunk's" "$tmp/w/.git/wt exists"
 fi
 
 # 5. Beads at the WRAPPER root, where every other part of the flow reads it (bd
@@ -376,10 +374,6 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
   git init -q -b main "$real_seed" || exit 1
   git -C "$real_seed" remote add origin "$real_remote" || exit 1
   printf '# recovered\n' >"$real_seed/README.md"
-  mkdir -p "$real_seed/.config"
-  printf '%s\n' '[post-start]' 'copy = "wt step copy-ignored --require-include"' \
-    >"$real_seed/.config/wt.toml"
-  printf '%s\n' '.env*' >"$real_seed/.worktreeinclude"
   printf '%s\n' .env .beads/ >"$real_seed/.gitignore"
   git -C "$real_seed" add . || exit 1
   git -C "$real_seed" -c user.name=t -c user.email=t@t commit -qm 'seed: README' || exit 1
@@ -395,10 +389,13 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
     ran=$((ran + 1))
     fail "the real fixture remote carries refs/dolt/data" "bd could not build or push the seed database"
   }
-  # the real bd, not the stand-in -- but the rex stand-in stays
+  # the real bd, not the stand-in -- but the rex stand-in stays, and so does the
+  # guard against the old worktree tool: a recipe that reached for it would be
+  # caught in this pass too, not only in the default one
   realbin=$tmp/realbin
   mkdir -p "$realbin"
   cp "$shim/rex" "$realbin/rex"
+  cp "$guards/wt" "$realbin/wt"
   PATH=$realbin:$base_path run_gclone "$tmp" "$real_remote" rw
   ran=$((ran + 1))
   if [ "$status" -ne 0 ]; then
@@ -410,7 +407,7 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
     fail "the issue from the remote is in the recovered database" "bd list says: [$recovered]"
   fi
   ran=$((ran + 1))
-  if [ -z "$(git -C "$real_remote" for-each-ref --format='%(refname)' refs/dolt/data 2>/dev/null)" ]; then
+  if [ -z "$(git -C "$real_remote" --no-optional-locks for-each-ref --format='%(refname)' refs/dolt/data 2>/dev/null)" ]; then
     fail "the fixture remote still holds refs/dolt/data" "no refs/dolt/data on $real_remote"
   fi
   ran=$((ran + 1))

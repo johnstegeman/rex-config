@@ -49,34 +49,187 @@ function M.project_from_common_dir(common_dir)
   return { root = root, name = name }
 end
 
--- Path of the main worktree from a decoded `wt list --format=json`.
--- Accepts schema 2 (items[].worktree.path + items[].worktree.main) and the
--- legacy flat shape ([].path + [].is_main); nil when neither flags a main.
-function M.main_worktree(list_json)
-  if type(list_json) ~= "table" then
-    return nil
-  end
-  local items = list_json.items or list_json
-  if type(items) ~= "table" then
-    return nil
-  end
-  for _, item in ipairs(items) do
-    if type(item) == "table" then
-      local path, is_main
-      if type(item.worktree) == "table" then
-        path, is_main = item.worktree.path, item.worktree.main
-      else
-        path, is_main = item.path, item.is_main
-      end
-      -- A literal true is what rex.json.decode gives for `"main": true`; the
-      -- string form is read the same way, because a producer that quoted the
-      -- flag would otherwise lose the main worktree and refuse the project.
-      if (is_main == true or is_main == "true") and type(path) == "string" then
-        return path
+-- git's worktree listing, as `git worktree list --porcelain` prints it: records
+-- are separated by a blank line, each record opens with `worktree <path>`, a
+-- record whose checkout is bare carries a line that is exactly `bare`, and a
+-- record whose branch is a local one carries `branch refs/heads/<name>`. This
+-- is the format rather than JSON because every git this flow supports prints
+-- it, and it is a read the flow already knows how to run.
+--
+-- `branch` is nil for a record that names no local branch -- a detached
+-- checkout, or a jj workspace, which git lists as detached -- because the
+-- directory is the only name such a checkout answers to.
+function M.parse_worktrees(text)
+  local worktrees = {}
+  local current
+  local listing = tostring(text or "") .. "\n"
+  for raw in listing:gmatch("([^\n]*)\n") do
+    local line = raw:gsub("\r$", "")
+    local path = line:match("^worktree (.*)$")
+    if path ~= nil then
+      current = { path = path, bare = false }
+      worktrees[#worktrees + 1] = current
+    elseif line == "bare" and current ~= nil then
+      current.bare = true
+    elseif line == "" then
+      current = nil
+    else
+      local branch = line:match("^branch refs/heads/(.+)$")
+      if branch ~= nil and current ~= nil then
+        current.branch = branch
       end
     end
   end
-  return nil
+  return worktrees
+end
+
+-- The floor each probe has to meet. An older tool answers like a tool that
+-- does not know a command, and the answer would be read as "not this VCS".
+--
+-- git's is 2.31 rather than the 2.28 the vendored contract names: the flow reads
+-- `git rev-parse --path-format=absolute --git-common-dir`, and --path-format
+-- arrived in 2.31. Every other git command here runs on an older git; this one
+-- word is what raises the floor.
+local JJ_FLOOR = "0.47"
+local GIT_FLOOR = "2.31"
+
+-- The root a probe answered with, or nil when it did not name one: the first
+-- line of stdout, trimmed, which is what `jj workspace root` and `git
+-- rev-parse --show-toplevel` each print.
+local function probe_root(result)
+  if type(result) ~= "table" or result.code ~= 0 then
+    return nil
+  end
+  local line = tostring(result.stdout or ""):match("^([^\n]*)") or ""
+  line = line:gsub("%s+$", "")
+  if line == "" then
+    return nil
+  end
+  return line
+end
+
+-- The message for a probe that did not answer, or nil when it did: 127 is a
+-- program that is not installed and 124 is one that hung. Neither is a VCS
+-- saying this is not its checkout, and reading it as one would let a missing
+-- jj look like a plain git repository and send the flow off to mutate the
+-- wrong thing.
+--
+-- The two get different remedies on purpose: a program that is not there is
+-- met by installing one, and no version of it makes a probe that hung answer.
+local function probe_refusal(binary, result, floor)
+  if type(result) ~= "table" then
+    return nil
+  end
+  if result.code == 124 then
+    return binary .. " did not answer (exit 124); the probe timed out"
+  end
+  if result.code ~= 127 then
+    return nil
+  end
+  return binary .. " did not run (exit 127); " .. binary .. " " .. floor
+    .. " or newer is required"
+end
+
+-- Which VCS owns the directory the two probes were run in: the probe results
+-- are `jj workspace root` and `git rev-parse --show-toplevel`, each a
+-- { code, stdout } table. jj answers in a colocated checkout as well as a
+-- plain one, so jj wins the tie: it is the tool that owns the changes there,
+-- and a git verb never mutates a jj checkout.
+function M.vcs_state(jj, git)
+  local jj_root = probe_root(jj)
+  local git_root = probe_root(git)
+  -- jj answered: the directory is a jj workspace whatever git made of it. A
+  -- jj that answers 0 and prints no root is still not a plain git checkout,
+  -- so that is a refusal rather than a fall-through.
+  if type(jj) == "table" and jj.code == 0 then
+    if jj_root == nil then
+      -- jj ran and exited 0, so no floor and no install is the remedy here: it
+      -- answered about a directory and named nothing, and asking it the same
+      -- question by hand is what shows what it really said.
+      return nil, "jj answered but named no workspace root, so this directory's VCS"
+        .. " cannot be decided; run jj workspace root in it to see what jj answers"
+    end
+    return { vcs = "jj", root = jj_root }
+  end
+  local refusal = probe_refusal("jj", jj, JJ_FLOOR)
+  if refusal ~= nil then
+    return nil, refusal
+  end
+  if git_root ~= nil then
+    return { vcs = "git", root = git_root }
+  end
+  refusal = probe_refusal("git", git, GIT_FLOOR)
+  if refusal ~= nil then
+    return nil, refusal
+  end
+  return nil, "this directory is neither a git worktree nor a jj workspace: neither probe"
+    .. " named a checked-out root. Start the flow from inside a git worktree or a jj"
+    .. " workspace."
+end
+
+-- The directory the repository's worktrees hang off, given the listing and the
+-- checkout that was probed. git prints the primary checkout first whatever
+-- directory it is asked from, so the first record is the base whenever it is not
+-- the directory that was probed: in the wrapper layout a person is usually in a
+-- worktree, and the base is the wrapper beside it. Asked from the primary itself
+-- -- a bare wrapper, or a colocated jj wrapper with jj's own workspace at the
+-- root -- the answer is that directory: the records under it are the checkouts it
+-- holds and not the base they hang off, so a record at <root>/main does not make
+-- that the base.
+--
+-- `root` is the caller's, and nothing here resolves it: at a bare wrapper root
+-- git has no working tree to name, so project_for takes the root from the
+-- listing's own first record there instead of from the toplevel probe.
+function M.base_dir(worktrees, root)
+  local first = type(worktrees) == "table" and worktrees[1] or nil
+  local primary = type(first) == "table" and first.path or nil
+  if primary ~= nil and primary ~= root then
+    return primary
+  end
+  return root
+end
+
+-- Where the project's main checkout is: a bare base is a wrapper that holds
+-- only .git, so its checkout is the worktree named main beside it, and any
+-- other base is a checkout itself.
+--
+-- The exception is the colocated jj wrapper jinit and jclone build: jj's
+-- `default` workspace sits at the wrapper root, so the base is a working tree
+-- there, and main is the workspace beside it. The listing already names it --
+-- the base holds a checkout called main -- and taking it is what puts a new
+-- directory INSIDE the wrapper rather than beside it, which is where the
+-- wrapper layout puts every checkout it holds.
+function M.main_dir(worktrees, base)
+  local first = type(worktrees) == "table" and worktrees[1] or nil
+  local beside = tostring(base) .. "/main"
+  if type(first) == "table" and first.bare then
+    return beside
+  end
+  for _, record in ipairs(type(worktrees) == "table" and worktrees or {}) do
+    if type(record) == "table" and record.path == beside then
+      return beside
+    end
+  end
+  return base
+end
+
+-- Where a new checkout called `name` goes: beside the main checkout, since a
+-- worktree created at <main>/../<name> is a sibling of the one a person works
+-- in. The name is a branch, so it becomes a directory by the same rule every
+-- other name in this flow does.
+--
+-- Nil when `main` holds no directory part to sit beside -- empty, a single
+-- segment like `main`, or a path with a trailing slash -- because a made-up
+-- path would hand the create step a directory nobody chose, and the caller has
+-- a question to ask instead. This is a pattern match and nothing more: it never
+-- asks the filesystem whether `main` is there, so a `main` that does not exist
+-- names a sibling path all the same.
+function M.workspace_dir(main, name)
+  local parent = tostring(main or ""):match("^(.*)/[^/]+$")
+  if parent == nil then
+    return nil
+  end
+  return parent .. "/" .. M.sanitize_branch(name)
 end
 
 -- The session whose label is exactly the project's name. The label is the only
@@ -145,8 +298,9 @@ function M.bead_rows(text)
   return rows
 end
 
--- `new-work.sh bases` rows as records: the ref -- empty for worktrunk's own
--- default -- and the remote that ref lives on, empty when it is local.
+-- `new-work.sh bases` rows as records: the ref a new branch can start from,
+-- and the remote that ref lives on, empty when it is local. new-work.sh prints
+-- no row without a ref, so every record here names one.
 function M.base_rows(text)
   local rows = {}
   for _, fields in ipairs(M.parse_rows(text)) do
@@ -160,7 +314,6 @@ end
 -- hold. (This is the trick rex-projects uses for its "new worktree" rows.)
 M.NO_BEAD = "\0none"
 M.NO_AGENT = "\0none"
-M.WT_DEFAULT = "\0default"
 
 -- The icon a bead's row carries, by issue type: names rex.ui.pick knows.
 local BEAD_ICON = {
@@ -207,18 +360,19 @@ function M.bead_question_title(project, rows)
 end
 
 -- The base question's items, in new-work.sh's order: the first row is the
--- answer the question opens on. An empty ref is worktrunk choosing the base
--- itself, which is a real answer and not a missing one.
+-- answer the question opens on. A row without a ref names nothing to start
+-- from, so it is left out rather than offered as an answer.
 function M.base_items(rows)
   local items = {}
   for _, row in ipairs(rows or {}) do
-    local default = row.ref == ""
-    items[#items + 1] = {
-      id = default and M.WT_DEFAULT or row.ref,
-      title = default and "worktrunk's default" or row.ref,
-      subtitle = row.remote ~= "" and ("on " .. row.remote) or "",
-      icon = default and "gear" or "branch",
-    }
+    if row.ref ~= "" then
+      items[#items + 1] = {
+        id = row.ref,
+        title = row.ref,
+        subtitle = row.remote ~= "" and ("on " .. row.remote) or "",
+        icon = "branch",
+      }
+    end
   end
   return items
 end
@@ -280,17 +434,19 @@ function M.random_branch_name(pick)
     .. BRANCH_NOUNS[pick(#BRANCH_NOUNS)]
 end
 
--- The directory name worktrunk derives from a branch -- the rule its
--- worktree-path template applies: a branch is not a path, so every separator
--- becomes a dash. It is what the worktree question opens on.
+-- The directory name a branch becomes: a branch is not a path, so every
+-- separator becomes a dash. It is what the worktree question opens on, and it
+-- is the name the tab's argv carries once the answer is taken -- the token
+-- between the vcs and the path -- so the wrapper registers the checkout under
+-- the name a human saw rather than re-deriving it.
 function M.sanitize_branch(branch)
   return (tostring(branch or ""):gsub("[/\\:]", "-"))
 end
 
--- Why this is not a worktree name, or nil when it is one. A name travels as
--- `--path ../<name>` from the main worktree, so it is a directory name and
--- nothing else: a separator would put the worktree where nobody named, and "."
--- or ".." would put it on top of an existing directory.
+-- Why this is not a worktree name, or nil when it is one. A worktree name is
+-- the last segment of the directory the checkout is made at, so it is a
+-- directory name and nothing else: a separator would put the checkout where
+-- nobody named, and "." or ".." would put it on top of an existing directory.
 function M.worktree_problem(name)
   if name:find("[/\\]") ~= nil then
     return "a worktree name is a name, not a path: " .. name
@@ -299,6 +455,85 @@ function M.worktree_problem(name)
     return "a worktree name cannot be " .. name
   end
   return nil
+end
+
+-- The directory name `name` becomes, or nil and the message that refuses it.
+--
+-- `name` is the name the checkout would be made under: the branch, or the
+-- worktree answer when there is one. `taken` is what the project already has
+-- beside its main checkout, as records of the form
+--
+--   { name = <the branch, or the directory when nothing names a branch there>,
+--     dir = <the directory it really lives in>, is_branch = <true for a branch>,
+--     primary = <true when it is the main checkout itself> }
+--
+-- Two things are refused, and they are different things. A name is already
+-- checked out when it is a branch that lives beside this checkout: the person
+-- wants that checkout, not a second one. And a name becomes a directory, so a
+-- name whose directory is one a checkout already lives in cannot be made --
+-- `feat/x` in `feat-x` and a request for `feat-x` are one directory and two
+-- names, and the message says both of them and where the first really lives.
+--
+-- Neither refusal reads a tool's reply halfway through: the names and the
+-- directories are known before anything is created.
+function M.worktree_name(name, taken)
+  local wanted = M.sanitize_branch(name)
+  if wanted == "" then
+    return nil, "a worktree name becomes a directory, and this one is empty; type a name"
+      .. " or keep the branch's own"
+  end
+  for _, used in ipairs(taken or {}) do
+    local other = tostring(used.name or "")
+    local dir = tostring(used.dir or wanted)
+    if used.is_branch == true and other == tostring(name) then
+      -- The checkout is beside main only when it is not main: a project whose
+      -- own branch is checked out in its primary checkout would otherwise read
+      -- "checked out at main beside the main checkout".
+      local where = " at " .. dir .. " beside the main checkout"
+      if used.primary == true then
+        where = " at the main checkout itself"
+      end
+      return nil, other .. " is already checked out" .. where
+        .. "; open that checkout instead of making a second one"
+    end
+    if dir == wanted then
+      local remedy = "so no worktree was made; give this work a name of its own"
+      if other ~= tostring(name) then
+        return nil, other .. " already has the checkout directory " .. dir
+          .. " beside the main checkout, and " .. tostring(name) .. " would be that"
+          .. " same directory, " .. remedy
+      end
+      -- The main checkout is not beside itself: a jj workspace listed as main is
+      -- the primary, and its own directory is no sibling of it.
+      if used.primary == true then
+        return nil, "the directory " .. dir .. " is the main checkout itself, and it is"
+          .. " already a checkout; " .. remedy
+      end
+      return nil, "the directory " .. dir .. " beside the main checkout is already a"
+        .. " checkout, " .. remedy
+    end
+  end
+  return wanted
+end
+
+-- Whether a probe's reply says the name it was asked about is already a branch.
+-- Both probes answer a name that exists with something on stdout and a name
+-- nobody has with nothing there, and their exit codes say the opposite of each
+-- other for the same answer: `git rev-parse --verify --quiet` exits 1 when the
+-- ref is not there, while `jj bookmark list` exits 0 having printed nothing but
+-- a warning on stderr. So the answer is what came out on stdout, never the
+-- status.
+--
+-- A reply that is not there at all -- rex.exec could not start the shell -- and a
+-- reply that failed (a shell with no git answers 127) are neither a yes nor a no:
+-- both read as "not taken", so the caller creates, and a create that cannot work
+-- fails in the pane with the tool's own line about it, which is a better message
+-- than a guess made here.
+function M.name_taken(reply)
+  if type(reply) ~= "table" or reply.code ~= 0 then
+    return false
+  end
+  return tostring(reply.stdout or ""):match("%S") ~= nil
 end
 
 -- Where this host keeps what it remembers between launches, from the two
@@ -365,38 +600,39 @@ M.options = {
   no_bead_prompt = "",
   -- The base a new branch starts from when nobody answered for this tab. Unset
   -- -- nil rather than a value, so it reads as a default -- is auto-detect: the
-  -- base question opens on the remote's own default branch. A string is that
-  -- question's first entry, and false is "let worktrunk choose" -- no --base
-  -- word at all.
+  -- base question opens on the one this project's own default puts first. A
+  -- string is that question's opening answer, and anything else is auto-detect
+  -- too: there is no "let the tool choose" answer left to configure.
   base = nil,
   script = beside_module("new-work.sh"),
 }
 
 -- The program the new tab runs, as POSIX sh (the tab gets it through
 -- `sh -c`, see new_tab_argv below for the parameters). It exists because the
--- pane has to outlive the agent: switch the worktree, run the agent in it, then
--- leave a login shell there, so worktrunk's hook output and the agent's last
--- lines stay readable above a prompt that works. Exiting that shell closes the
--- tab.
+-- pane has to outlive the agent: make the checkout, run the agent in it, then
+-- leave a login shell there, so the create's output and the agent's last lines
+-- stay readable above a prompt that works. Exiting that shell closes the tab.
 --
 -- Every value the flow knows arrives as a positional parameter, so no branch,
--- base, path, agent name or prompt is ever written into this text: a branch
--- with a slash, a prompt with quotes and an agent name with a space each stay
--- one argument, because the shell hands them over as they were. Nothing here is
--- bash -- it runs on whatever `sh` the machine has.
+-- ref, remote, path, agent name or prompt is ever written into this text: a
+-- branch with a slash, a prompt with quotes and an agent name with a space each
+-- stay one argument, because the shell hands them over as they were. Nothing
+-- here is bash -- it runs on whatever `sh` the machine has.
 M.new_tab_script = [==[
-# $1 = branch, $2 = base (empty when there is none), $3 = the remote the base
-# lives on (empty when there is nothing to fetch), $4 = the worktree's directory
-# (empty when worktrunk's own template should name it), then the agent and the
-# arguments it is started with, the prompt last. An empty agent is an answer --
-# the agent question's "(none)" -- and the pane then goes straight to a login
-# shell, with the prompt said out loud instead of dropped.
+# $1 = branch, $2 = git or jj, $3 = the sanitized directory name (the jj
+# workspace's name), $4 = the ref the branch starts from -- empty when the base
+# checkout's HEAD is meant -- $5 = the remote that ref lives on (empty when there
+# is nothing to fetch), $6 = the directory the checkout is made at or attached
+# into, $7 = create or attach, then the agent and the arguments it is started
+# with, the prompt last. An empty agent is an answer -- the agent question's
+# "(none)" -- and the pane then goes straight to a login shell, with the prompt
+# said out loud instead of dropped.
 
-# A login shell is this program's last act, and every path below ends here: it
-# is what keeps the pane alive once the agent is gone, with the output above it
-# still readable, and exiting it is what closes the tab. A $SHELL naming a
-# program that is not installed would leave the pane dead with exit 127, so the
-# plain sh is the fallback.
+# A login shell is this program's last act, and every path below ends here: it is
+# what keeps the pane alive once the agent is gone, with the output above it still
+# readable, and exiting it is what closes the tab. A $SHELL naming a program that
+# is not installed would leave the pane dead with exit 127, so the plain sh is the
+# fallback.
 leave_shell() {
   if [ -n "${SHELL:-}" ] && command -v "$SHELL" >/dev/null 2>&1; then
     exec "$SHELL" -l
@@ -404,114 +640,232 @@ leave_shell() {
   exec /bin/sh -l
 }
 
-# The four parameters come before the agent, and `shift 4` on a short list is
-# fatal in a non-interactive shell -- dash exits outright -- which would leave
+# Seven values come before the agent, and a `shift` past the end of a short list
+# is fatal in a non-interactive shell -- dash exits outright -- which would leave
 # the pane with nothing in it. So a broken caller is answered with a shell too,
-# and the message names all four.
-if [ "$#" -lt 4 ]; then
-  printf 'rex-config: the tab needs branch, base, remote and worktree\n' >&2
+# and the message names all eight words the tab is built from.
+if [ "$#" -lt 8 ]; then
+  printf 'rex-config: the tab needs branch, vcs, name, ref, remote, path, mode and agent\n' >&2
   leave_shell
 fi
 
 branch=$1
-base=$2
-remote=$3
-worktree=$4
-shift 4
+vcs=$2
+# The sanitized directory name. Nothing in the git path below needs it; it is
+# here because a jj workspace is registered under the name a human sees, and the
+# wrapper must never re-derive it from the branch.
+name=$3
+ref=$4
+remote=$5
+path=$6
+mode=$7
+# The agent is $1 from here on, with its own arguments behind it and the prompt
+# last -- which is what the run at the bottom execs.
+shift 7
 
-# A fetch in a pane nobody can type into must never stop on a credential
-# prompt: it would hang there invisibly. So git's terminal prompt is turned off
-# before the fetch below and before worktrunk, whose hooks run git too.
+# A fetch in a pane nobody can type into must never stop on a credential prompt:
+# it would hang there invisibly. So git's terminal prompt is turned off before
+# anything below can reach the network.
 export GIT_TERMINAL_PROMPT=0
 
+# The agent word, which may be empty: the agent question's "(none)" is an answer,
+# and the pane then goes straight to the shell. The guard above is what makes it
+# safe to read here -- the word may be empty, but it is always there.
+agent=$1
 # Named once so the messages below can name what is not started even when no
-# agent was asked for: "not starting " is not a sentence. ${1-} rather than $1
-# because a caller that sent the four parameters and nothing else leaves it
-# unset, and `nounset` would end this wrapper before it could open a shell.
-agent=${1-}
+# agent was asked for: "not starting " is not a sentence.
 what=${agent:-an agent}
 
-# A base that lives on a remote is fetched before the switch, so a new branch
-# starts from what the remote has now rather than from whatever this machine
-# saw last. The remote is the question's answer and is never derived from the
-# ref's shape; an empty one means the base is local, so there is nothing to
-# fetch.
+# The directory is the caller's, decided before anything was created, so nothing
+# is read back out of a tool's reply. Both ways it can be wrong are refused here,
+# before anything is created: an empty one leaves nothing to make, and one that
+# already exists is a stale directory or a name that is taken, where creating on
+# top of it would put the agent in work nobody named.
+if [ -z "$path" ]; then
+  printf 'rex-config: %s was not created: the tab was given no directory for it; not starting %s\n' \
+    "$branch" "$what" >&2
+  leave_shell
+fi
+if [ -e "$path" ]; then
+  printf 'rex-config: %s already exists, so %s was not created there; not starting %s\n' \
+    "$path" "$branch" "$what" >&2
+  leave_shell
+fi
+
+# Every step below mutates VCS state, and in a jj checkout that is jj's to do:
+# `git fetch` and `git worktree add` in a jj checkout are the corruption this
+# flow exists to avoid. So the jj path below is jj's own commands and never
+# git's, and a vcs that is neither is refused by name before any of the steps
+# runs, rather than served by git's. The command a create failure names is the
+# one this vcs has.
+case $vcs in
+  git) create_step="git worktree add" ;;
+  jj) create_step="jj workspace add" ;;
+  *)
+    printf 'rex-config: creating a checkout for %s in a %s checkout is not in this tab yet; %s was not created\n' \
+      "$branch" "$vcs" "$branch" >&2
+    leave_shell
+    ;;
+esac
+
+# A mode that is neither create nor attach is a caller bug, refused here beside
+# the path guards above, before the fetch: an attach on a word nobody defined
+# would put a branch in a directory nobody asked for, and there is nothing to
+# learn about that from the network.
+case $mode in
+  create|attach) ;;
+  *)
+    printf 'rex-config: %s is not create or attach; %s was not created\n' \
+      "$mode" "$branch" >&2
+    leave_shell
+    ;;
+esac
+
+# A ref that lives on a remote is fetched before the create, so a new branch
+# starts from what the remote has now rather than from whatever this machine saw
+# last. The remote is the question's answer and is never derived from the ref's
+# shape; an empty one means the ref is local, so there is nothing to fetch.
 #
 # The fetch is bounded by timeout or gtimeout when the machine has one, and by
 # nothing otherwise: the exported guard is what really prevents the invisible
 # credential prompt, and a slow network is worth waiting out in a pane somebody
 # asked for. Its stdin is /dev/null as well, so nothing can read from the pane.
 #
-# git's own last words are dropped: the line below says what failed and what
-# happens next, and a failed fetch is not the reason to fill the pane.
-fetch_base() {
+# git's or jj's own last words are dropped: the line below says what failed and
+# what happens next, and a failed fetch is not the reason to fill the pane.
+fetch_remote() {
   if command -v timeout >/dev/null 2>&1; then
-    timeout 30 git fetch --quiet "$remote" </dev/null >/dev/null 2>&1
+    timeout 30 "$@" </dev/null >/dev/null 2>&1
   elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout 30 git fetch --quiet "$remote" </dev/null >/dev/null 2>&1
+    gtimeout 30 "$@" </dev/null >/dev/null 2>&1
   else
-    git fetch --quiet "$remote" </dev/null >/dev/null 2>&1
+    "$@" </dev/null >/dev/null 2>&1
   fi
 }
 
-# worktrunk owns the switch: --create makes the branch and its worktree, --base
-# says what the branch starts from, --path puts the worktree where the person
-# named, and --no-cd leaves this shell where it is, so the worktree's path is
-# read from the JSON reply rather than arrived at by changing directory. Either
-# way the project's hooks run here, and their output belongs on this pane.
+# What the fetch is belongs to the vcs the flow detected: git fetches the remote
+# it was given, while a jj checkout fetches through `jj git fetch --remote`, so no
+# git process of this wrapper's ever opens that repository. Neither fetch is
+# fatal; see below.
+fetch_base() {
+  if [ "$vcs" = jj ]; then
+    fetch_remote jj git fetch --remote "$remote"
+  else
+    fetch_remote git fetch --quiet "$remote"
+  fi
+}
+
+# The checkout, made by the vcs the flow detected, at the path the caller chose:
+# nothing is read back out of a reply.
 #
-# --base and --path are only sent when there is something to send: an empty base
-# means worktrunk chooses, and an empty path means its own worktree-path
-# template does -- an empty word for either would be a value nobody gave.
-switch_worktree() {
-  set -- --create "$branch"
-  if [ -n "$base" ]; then
-    set -- "$@" --base "$base"
+# git: `worktree add -b <branch> <path> <ref>` names the ref with the branch and
+# checks it out, and `worktree add <path> <branch>` attaches a branch that
+# already exists.
+#
+# jj: `workspace add --colocate --name <name> <path> -r <ref>` is one command for
+# both modes -- a second working copy of the same repo, registered under the
+# sanitized name a human sees rather than under the branch, whose working copy is
+# a fresh empty commit on top of the ref. Naming the branch is the step after it,
+# because only a create names one.
+#
+# The ref is sent only when there is one: an empty word would ask for a revision
+# nobody named, while the base checkout's HEAD is what starts the work when the
+# question named nothing.
+create_worktree() {
+  if [ "$vcs" = jj ]; then
+    if [ -n "$ref" ]; then
+      jj workspace add --colocate --name "$name" "$path" -r "$ref"
+    else
+      jj workspace add --colocate --name "$name" "$path"
+    fi
+    return
   fi
-  if [ -n "$worktree" ]; then
-    set -- "$@" --path "$worktree"
-  fi
-  set -- "$@" --no-cd --format=json
-  wt switch "$@"
+  case $mode in
+    create)
+      if [ -n "$ref" ]; then
+        git worktree add -b "$branch" "$path" "$ref"
+      else
+        git worktree add -b "$branch" "$path"
+      fi
+      ;;
+    attach) git worktree add "$path" "$branch" ;;
+  esac
+}
+
+# Naming the branch in a jj workspace is a step of its own, because the workspace
+# is not enough: its working copy is a fresh empty commit on top of the ref, so
+# nothing in it carries the branch's name yet. `jj bookmark create <branch> -r @`
+# run inside it is what names that commit.
+#
+# It runs in a subshell, so this program stays in the tab's directory until the cd
+# below. A cd that fails exits 99, a number jj itself does not use, so the caller
+# can tell "there is no workspace to enter" from "jj said no" and name the right
+# one.
+name_branch() {
+  ( cd -- "$path" || exit 99; jj bookmark create "$branch" -r @ )
 }
 
 # A fetch that fails does not cost the work: one line says the ref is as it was,
-# and the switch below runs from it anyway. The failure line names the base, so
-# a remote sent without one is not fetched at all: there would be no ref to name
-# and nothing the branch could start from.
-if [ -n "$base" ] && [ -n "$remote" ]; then
+# and the create below runs from it anyway. A create with no ref of its own
+# starts from the base checkout's HEAD, so that is the name the line gives the
+# ref it could not freshen -- never an empty slot, which would read "starts
+# from  as it is". The two words are chosen here rather than spelled inside the
+# printf, because a quote inside `${ref:-...}` is parsed as one by dash.
+if [ -n "$remote" ]; then
   if ! fetch_base; then
+    starts=$ref
+    if [ -z "$starts" ]; then
+      starts="the base checkout's HEAD"
+    fi
     printf 'rex-config: could not fetch %s; %s starts from %s as it is\n' \
-      "$remote" "$branch" "$base" >&2
+      "$remote" "$branch" "$starts" >&2
   fi
 fi
 
-listing=$(switch_worktree)
-# The assignment's status is the switch's own, captured before anything else
-# runs: a worktrunk that failed has already said why, on this pane's stderr.
-switched=$?
-
-# The worktree the switch chose, and nothing else: the agent must never start in
-# the wrong directory, so a path that cannot be read -- the switch failed, jq is
-# missing, the reply carries none -- means the agent is not started at all.
-path=
-if [ "$switched" -eq 0 ]; then
-  path=$(printf '%s\n' "$listing" | jq -r '.path // empty')
-fi
-
-if [ -z "$path" ]; then
-  # Two steps can leave no path: a switch that failed, whose own message is already
-  # on this pane, or a switch that worked and a reply whose path cannot be read
-  # (jq missing, or no path in it). Naming the step that went wrong is the point of
-  # the line, so neither case says "no path (exit 0)".
-  if [ "$switched" -eq 0 ]; then
-    printf 'rex-config: could not read the worktree path of %s from the switch reply (jq missing, or no path in it); not starting %s\n' \
-      "$branch" "$what" >&2
-  else
-    printf 'rex-config: wt switch %s failed (exit %s); not starting %s\n' \
-      "$branch" "$switched" "$what" >&2
-  fi
+# The create's status is captured before anything else runs: the vcs has already
+# said why on this pane's stderr, and the line below says which step failed --
+# the command this vcs really has, not the other one's -- where, and that no
+# agent starts.
+create_worktree
+created=$?
+if [ "$created" -ne 0 ]; then
+  printf 'rex-config: could not create %s at %s (%s exited %s); not starting %s\n' \
+    "$branch" "$path" "$create_step" "$created" "$what" >&2
   leave_shell
+fi
+
+# The branch is named after the workspace exists, and only in a create: an attach
+# was given a branch that already exists, so there is nothing to name. A failure
+# here is not a lost workspace -- it is there, at the path, with the ref in it --
+# so the line says so and names the one command that finishes the job.
+#
+# That command is `jj bookmark set`, not a second `create`: the failure this
+# step really meets is a bookmark that already exists -- the branch was made
+# somewhere else -- where `create` exits the same way again while `set` moves it
+# to the new workspace's commit. A cd that could not enter the workspace says
+# that instead, and cannot promise the workspace is there, so its remedy asks
+# first.
+#
+# `set` is the remedy for a bookmark that exists, and it only moves forward: when
+# that bookmark is AHEAD of the new workspace's `@` -- the branch was made
+# somewhere else and has moved since -- a plain `set` refuses as well, and jj's
+# own hint then names `--allow-backwards`. The printed remedy stays the plain
+# `set` on purpose: the line a person reads has to be the command that works in
+# the case this step really meets, and the one that needs `--allow-backwards` is
+# jj telling its own user what to add.
+if [ "$vcs" = jj ] && [ "$mode" = create ]; then
+  name_branch
+  named=$?
+  if [ "$named" -eq 99 ]; then
+    printf 'rex-config: could not enter %s to name %s; if the workspace is there, run "jj bookmark set %s -r @" in it to finish the job; not starting %s\n' \
+      "$path" "$branch" "$branch" "$what" >&2
+    leave_shell
+  fi
+  if [ "$named" -ne 0 ]; then
+    printf 'rex-config: could not name %s in the workspace at %s (jj bookmark create exited %s); the workspace exists, so run "jj bookmark set %s -r @" there to finish the job; not starting %s\n' \
+      "$branch" "$path" "$named" "$branch" "$what" >&2
+    leave_shell
+  fi
 fi
 
 # `cd --` ends the options: a path that starts with a dash is a directory like
@@ -521,9 +875,9 @@ cd -- "$path" || {
   leave_shell
 }
 
-# No agent was asked for: the pane is the worktree and a login shell. The prompt
-# is the last parameter -- whatever else came with it belonged to an agent that
-# is not running -- and it has nowhere to go now, so it is printed above the
+# No agent was asked for: the pane is the new directory and a login shell. The
+# prompt is the last parameter -- whatever else came with it belonged to an agent
+# that is not running -- and it has nowhere to go now, so it is printed above the
 # shell rather than disappearing with the question that collected it.
 if [ -z "$agent" ]; then
   prompt=
@@ -542,8 +896,8 @@ fi
 # the dead pane all over again. The wrapper therefore ignores INT for exactly
 # the length of the agent's run, and the agent gets the default disposition
 # back in its own child. Outside this, INT is left alone: interrupting the
-# fetch above or the switch itself (a hook approval prompt, say) still stops the
-# wrapper as it did -- neither sits inside the window this trap opens.
+# fetch above or the create itself still stops the wrapper as it did -- neither
+# sits inside the window this trap opens.
 trap '' INT
 ( trap - INT; exec "$@" )
 trap - INT
@@ -553,15 +907,17 @@ leave_shell
 -- The command the new tab runs: that wrapper, with everything it needs as a
 -- parameter --
 --
---   sh -c SCRIPT sh <branch> <base> <remote> <worktree> <agent> [agent_args...] <prompt>
+--   sh -c SCRIPT sh <branch> <vcs> <name> <ref> <remote> <path> <mode> <agent>
+--                    [agent_args...] [prompt]
 --
--- because a parameter is the one way a branch, a base, a remote, a path, a
+-- because a parameter is the one way a branch, a ref, a remote, a path, a
 -- prompt or an agent name reaches a shell without the shell parsing it as text.
 -- The prompt is the one the person typed or accepted, or -- when they never
 -- answered -- the configured template. An empty agent is the agent question's
 -- "(none)": the wrapper starts nothing and hands the pane to a login shell. An
--- empty base is "no --base at all", an empty remote is "nothing to fetch", and
--- an empty worktree is worktrunk's own worktree-path template.
+-- empty ref is "the base checkout's HEAD", an empty remote is "nothing to
+-- fetch", and the mode is the caller's: the flow creates the branch it just
+-- named, and a caller that has a branch of its own attaches that one.
 --
 -- The prompt is not always there: a blank answer -- or a template that renders
 -- to nothing -- sends no prompt parameter at all, so the argv ends after the
@@ -571,6 +927,23 @@ function M.new_tab_argv(project, args)
   args = args or {}
   assert(type(args.branch) == "string" and args.branch ~= "",
     "new_tab_argv: a branch is required")
+  -- The VCS is decided before the tab is made, and the wrapper dispatches on
+  -- it: a value it does not know is refused in the pane, so a caller that
+  -- invents a third name is refused here, where the message can still say which
+  -- argument is wrong.
+  assert(args.vcs == "git" or args.vcs == "jj",
+    "new_tab_argv: vcs is git or jj")
+  -- The sanitized directory name: what a human sees, and the name a jj
+  -- workspace is registered under. The wrapper never re-implements the
+  -- sanitize rule, so an empty name is a caller bug rather than a value to
+  -- invent here.
+  assert(type(args.name) == "string" and args.name ~= "",
+    "new_tab_argv: a name is required")
+  -- The directory the checkout is made at, decided before it is made -- nothing
+  -- is read back out of a tool's reply. An empty path would leave the wrapper
+  -- with nothing to create, so it is refused here rather than in the pane.
+  assert(type(args.path) == "string" and args.path ~= "",
+    "new_tab_argv: a path is required")
   -- The configured default is a program that has to exist: nobody may set an
   -- empty agent in a configuration file and quietly get no agent at all. An
   -- answer may say none, and that is the only way to say it.
@@ -603,33 +976,25 @@ function M.new_tab_argv(project, args)
     end
   end
 
-  -- The base a new branch starts from, and the remote that base lives on. The
-  -- base question resolves both -- no ref is read here -- so this only carries
-  -- the answer, and the base is three-valued: a string is the ref to create
-  -- from, false is the question's "let worktrunk choose" (and travels as the
-  -- empty parameter, worktrunk's own default), and absent means the question
-  -- was never asked -- a hand-run `rex do` -- so the configured base is the
-  -- fallback.
-  local base = ""
+  -- The ref a new branch starts from, and the remote that ref lives on. The base
+  -- question resolves both -- no ref is read here -- so this only carries the
+  -- answer: a string is the ref, and an empty parameter is the base checkout's
+  -- HEAD.
+  local ref = ""
   if type(args.base) == "string" then
-    base = args.base
-  elseif args.base == nil and type(M.options.base) == "string" then
-    base = M.options.base
+    ref = args.base
   end
-  -- The remote rides beside the base and is sent only when the question found
-  -- the base on one: an empty parameter is nothing to fetch, which is what keeps
-  -- a local base from costing a `git fetch` in the tab.
+  -- The remote rides beside the ref and is sent only when the question found the
+  -- ref on one: an empty parameter is nothing to fetch, which is what keeps a
+  -- local ref from costing a `git fetch` in the tab.
   local remote = ""
   if type(args.base_remote) == "string" then
     remote = args.base_remote
   end
-  -- A worktree name is a directory name, and the tab runs in the main worktree,
-  -- so `../<name>` is its sibling -- which is what worktrunk's own template
-  -- builds. An empty name is "no --path word at all".
-  local worktree = ""
-  if type(args.worktree) == "string" and args.worktree ~= "" then
-    worktree = "../" .. args.worktree
-  end
+  -- What the create is: a branch nobody has made yet is created from the ref,
+  -- and a name that is already taken is attached instead. The flow decides which
+  -- when it finds the name, so this carries the decision rather than making one.
+  local mode = args.create == true and "create" or "attach"
 
   local argv = {
     "sh", "-c", M.new_tab_script,
@@ -637,9 +1002,12 @@ function M.new_tab_argv(project, args)
     -- branch in $1 rather than the program's own name.
     "sh",
     args.branch,
-    base,
+    args.vcs,
+    args.name,
+    ref,
     remote,
-    worktree,
+    args.path,
+    mode,
     agent,
   }
   -- An agent's arguments are the agent's, so they travel only when one starts.
@@ -677,10 +1045,10 @@ end
 -- `bounds` -- the float's geometry -- now gets: there is no float to place.
 
 -- Rex runs an action with its own PATH -- /usr/bin:/bin:/usr/sbin:/sbin on this
--- Mac -- which knows nothing of mise or Homebrew installs, while the design puts
--- wt, jq and bd on the login shell's PATH. wt, bd and new-work.sh therefore run
--- in that shell, which is also where mise keeps the environment its shims need.
--- Every word handed to it is quoted; see quote() below.
+-- Mac -- which knows nothing of mise or Homebrew installs, while git, jj, jq,
+-- bd and new-work.sh are on the login shell's PATH. Every one of them therefore
+-- runs in that shell, which is also where mise keeps the environment its shims
+-- need. Every word handed to it is quoted; see quote() below.
 local function login_shell()
   local shell = os and os.getenv and os.getenv("SHELL")
   if type(shell) ~= "string" or shell == "" then
@@ -722,9 +1090,9 @@ local function quote(text)
 end
 
 -- new-work.sh, run the way the flow runs it: through the login shell, whose
--- PATH is what knows wt, bd and jq, with every word quoted so no branch, path or
--- id is ever parsed as shell text. WORDS are the verb and its arguments; the
--- script comes in front of them.
+-- PATH is what knows bd and jq, with every word quoted so no branch, path or id
+-- is ever parsed as shell text. WORDS are the verb and its arguments; the script
+-- comes in front of them.
 local function run_script(words, cwd)
   local parts = { quote(M.options.script) }
   for _, word in ipairs(words) do
@@ -757,52 +1125,142 @@ local function call(method, request)
   return reply
 end
 
--- The project a directory belongs to: its root and name from git's common
--- directory, and the main worktree from worktrunk. Returns nil and a message
--- naming the reason when the directory is not in a repository this can use.
+-- The project a directory belongs to, asked with the two probes the contract
+-- names: which VCS owns the directory and its root, the directory the
+-- repository's checkouts hang off, the checkout main lives in, and the project's
+-- name. Returns nil and a message naming the reason and the remedy when the
+-- directory is not a checkout this flow can use.
+--
+-- `notices` carries one line per state change this call had to make, and it
+-- belongs to the call that made it: converting a non-colocated jj checkout in
+-- place, because every git read below needs a colocated one. A caller prints
+-- them; a detection that changed nothing returns none.
+--
+-- `checkouts` is the listing this call read, record by record, because that is
+-- the one answer to "which names does this project already use for a checkout":
+-- a new directory must not be one of them, and a second read would be the same
+-- read twice and another way to fail.
 function M.project_for(cwd)
-  local git, git_reason = run({ "git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir" })
-  if git == nil then
-    return nil, "git could not be run: " .. tostring(git_reason)
-  end
-  if git.code ~= 0 then
-    return nil, "not a git repository: " .. cwd
-  end
+  -- A probe that could not start at all is not a tool saying "not my checkout":
+  -- it is read as exit 127, the code a shell gives a program it does not have, so
+  -- that vcs_state refuses it by name and floor rather than falling through to the
+  -- other probe -- a machine with no jj must not look like a plain git repository.
+  --
+  -- Every driver here runs in the login shell, like the rest of this module: that
+  -- is where the user's tools actually are -- Rex hands an action the minimal PATH
+  -- that knows neither mise nor Homebrew, and jj lives there and not on it -- so a
+  -- jj probe read on Rex's own PATH would answer "did not run" for every jj
+  -- project. Every word in these command lines is a constant and the directory
+  -- travels as the process's own, so no path is ever spliced into shell text.
+  local jj = run_in_shell("jj workspace root", cwd) or { code = 127 }
+  local git = run_in_shell("git --no-optional-locks rev-parse --show-toplevel", cwd)
+    or { code = 127 }
 
-  -- Only the absolute form names a project: the plain one prints ".git", which
-  -- project_from_common_dir refuses rather than turn into empty strings.
-  local common_dir = (git.stdout or ""):gsub("%s+$", "")
-  local project = M.project_from_common_dir(common_dir)
-  if project == nil then
-    return nil, "could not resolve the project root of " .. cwd
+  -- A directory the probes cannot name is not yet a refusal: the wrapper itself is
+  -- one of the places this flow is started from, and it is a bare repository -- so
+  -- `git rev-parse --show-toplevel` has no working tree to name there and answers
+  -- as a directory that is no checkout at all. The listing below is asked about
+  -- the directory that was probed in that case, and only a first record marked
+  -- `bare` makes it a base: that record is what says the directory is the
+  -- repository the worktrees hang off, rather than a directory that merely holds a
+  -- bare repository nothing points at. No listing, or a listing that opens with
+  -- something else, and the refusal stands.
+  --
+  -- A probe that did not run or did not answer is a refusal by name and floor, not
+  -- a "no": nothing below resolves the directory on the other tool's behalf, or a
+  -- machine with no jj would read as a plain git wrapper.
+  --
+  -- A jj that ran, exited 0 and named no root is the third way vcs_state refuses,
+  -- and it is a refusal here too: the directory is a jj that said nothing about
+  -- it, so the bare-root branch below must not read a listing on its behalf. Only
+  -- a directory NEITHER probe named is a candidate for the wrapper's bare root --
+  -- which is the answer both probes give there, each with a diagnosis of its own
+  -- rather than with a silence.
+  local refused = probe_refusal("jj", jj, JJ_FLOOR) ~= nil
+    or probe_refusal("git", git, GIT_FLOOR) ~= nil
+    or (type(jj) == "table" and jj.code == 0 and probe_root(jj) == nil)
+  local state, why = M.vcs_state(jj, git)
+  if state == nil and refused then
+    return nil, why
   end
+  local root = state ~= nil and state.root or cwd
+  local bare_root = state == nil
 
-  local listed, list_reason = run_in_shell("wt list --format=json", project.root)
-  if listed == nil or listed.code ~= 0 then
-    return nil, "worktrunk could not list worktrees for " .. project.root .. ": "
-      .. first_line(listed and listed.stderr or list_reason)
-  end
-
-  -- main_worktree reads the decoded document, not raw text: raw JSON is never a
-  -- table. rex.json.decode reports bad text by returning nil and a reason rather
-  -- than raising, so the value decides -- and what it is, when it is not an
-  -- object, is what the message names.
-  local decoded, decode_reason = rex.json.decode(listed.stdout or "")
-  if type(decoded) ~= "table" then
-    local why
-    if decode_reason ~= nil then
-      why = tostring(decode_reason)
-    else
-      why = "the listing decoded to a " .. type(decoded) .. ", not an object"
+  local notices = {}
+  -- A git that did not run (127) or did not answer (124) never saw this checkout,
+  -- so converting a jj workspace on its behalf would be a change made on a guess:
+  -- the listing below is what says git cannot read the checkout, and its own error
+  -- is the one to surface.
+  local git_blind = probe_root(git) == nil and git.code ~= 127 and git.code ~= 124
+  if state ~= nil and state.vcs == "jj" and git_blind then
+    -- A non-colocated jj checkout answers jj and nothing of git's, and the reads
+    -- below are git's. The conversion is jj's own command -- git never mutates a
+    -- jj checkout -- and it is idempotent, so a second detection runs it too and
+    -- has nothing to report.
+    local converted, convert_reason = run_in_shell("jj git colocation enable", root)
+    if converted == nil or converted.code ~= 0 then
+      return nil, "could not turn " .. root .. " into a colocated jj checkout: "
+        .. first_line(converted and converted.stderr or convert_reason)
+        .. ". Run jj git colocation enable there to see why."
     end
-    return nil, "could not read the worktrunk listing for " .. project.root .. ": " .. why
-  end
-  local main = M.main_worktree(decoded)
-  if main == nil then
-    return nil, "no main worktree found for " .. project.root
+    notices[#notices + 1] = "Converted " .. root
+      .. " into a colocated jj checkout with jj git colocation enable, so git can read it."
   end
 
-  return { root = project.root, name = project.name, main = main }
+  -- The listing is a read, so it carries the flag and runs in a jj checkout as
+  -- well: the base is its first record, which is the primary checkout from
+  -- whatever directory git is asked in.
+  local listing, listing_reason = run_in_shell(
+    "git --no-optional-locks worktree list --porcelain", root)
+  if listing == nil or listing.code ~= 0 then
+    if bare_root then
+      return nil, why
+    end
+    return nil, "git could not list the worktrees of " .. root .. ": "
+      .. first_line(listing and listing.stderr or listing_reason)
+  end
+  local worktrees = M.parse_worktrees(listing.stdout)
+  if bare_root then
+    local first = worktrees[1]
+    if first == nil or not first.bare then
+      return nil, why
+    end
+    -- The listing's own first record is the root here, because the probe that
+    -- would have named one refused: at a bare root the two are the same directory.
+    root = first.path
+  end
+  local base = M.base_dir(worktrees, root)
+
+  -- Only the absolute form of the common directory names a project: the plain one
+  -- prints ".git", which project_from_common_dir refuses rather than turn into
+  -- empty strings.
+  local common, common_reason = run_in_shell(
+    "git --no-optional-locks rev-parse --path-format=absolute --git-common-dir", root)
+  if common == nil or common.code ~= 0 then
+    return nil, "git could not name the common directory of " .. root .. ": "
+      .. first_line(common and common.stderr or common_reason)
+  end
+  local common_dir = (common.stdout or ""):gsub("%s+$", "")
+  local named = M.project_from_common_dir(common_dir)
+  if named == nil then
+    return nil, "could not resolve the project name of " .. root
+      .. " from the common directory git named (" .. common_dir
+      .. "); run git rev-parse --path-format=absolute --git-common-dir there to see it"
+  end
+
+  return {
+    vcs = state ~= nil and state.vcs or "git",
+    root = root,
+    base = base,
+    main = M.main_dir(worktrees, base),
+    name = named.name,
+    notices = notices,
+    -- The listing this call already read, record by record: the flow's one
+    -- answer to "which names does this project already use for a checkout",
+    -- which is what a new directory must not be. Reading it a second time
+    -- would be the same read twice, and a second way for it to fail.
+    checkouts = worktrees,
+  }
 end
 
 -- bd's own way of saying a directory has no database. A failure that says
@@ -811,7 +1269,7 @@ end
 local NO_DATABASE = "no beads database"
 
 -- Whether the project has a beads database, asked from the main worktree: in
--- the worktrunk layout the root holds only .git, and main/.beads/redirect is
+-- the wrapper layout the root holds only .git, and main/.beads/redirect is
 -- what resolves the database.
 --
 -- Returns true, or false and the reason bd gave: nil when bd ran and reported no
@@ -882,12 +1340,14 @@ local function ready_beads(main)
 end
 
 -- The base question's rows, in the order new-work.sh prints them: the opening
--- answer first, then the short cycle around it.
-local function base_choices(main)
-  local words = { "bases", "--main", main }
-  if M.options.base == false then
-    words[#words + 1] = "--no-base"
-  elseif type(M.options.base) == "string" then
+-- answer first, then the rest. The project's vcs decides where they come from
+-- -- a git project's refs, or a jj project's bookmarks -- so it travels with
+-- the lookup rather than being guessed there.
+local function base_choices(main, vcs)
+  local words = { "bases", "--main", main, "--vcs", vcs }
+  -- A configured base names the answer the question opens on. There is no "let
+  -- the tool choose" answer any more, so nothing here is a false.
+  if type(M.options.base) == "string" then
     words[#words + 1] = "--base"
     words[#words + 1] = M.options.base
   end
@@ -918,15 +1378,57 @@ local function branch_default(main, bead, issue_type)
   return (tostring(reply.stdout or ""):gsub("%s+$", ""))
 end
 
--- Whether git would accept this as a branch name, asked of git itself. The
--- reply is compared with the name that went in because check-ref-format
+-- The checkouts this project already has beside its main checkout, as records of
+-- the name each one answers to and the directory it really lives in: a branch
+-- record names the branch and the directory, which a worktree name of its own can
+-- make different from the branch's own, and a directory-only record names the
+-- directory twice, because nothing there names a branch -- a jj workspace is
+-- listed as detached, and it is registered under its directory name.
+--
+-- Only the records beside the main checkout are taken, because the new directory
+-- is that directory's sibling: a checkout sharing a name elsewhere in the tree is
+-- no collision at all. A jj workspace created somewhere else is likewise not
+-- listed here, and its name -- which jj keeps unique -- is the create's to refuse
+-- at create time, in the pane, with jj's own words.
+local function taken_checkouts(checkouts, main)
+  local parent = tostring(main or ""):match("^(.*)/[^/]+$")
+  local taken = {}
+  for _, checkout in ipairs(checkouts or {}) do
+    local path = tostring(checkout.path or "")
+    local dir_parent, dir = path:match("^(.*)/([^/]+)$")
+    -- The record for the main checkout itself is taken too -- it is a checkout
+    -- beside its own parent like any other -- so a refusal about it must not say
+    -- it lives "beside" itself; `primary` is how the message tells them apart.
+    if parent ~= nil and dir ~= nil and dir_parent == parent then
+      local branch = type(checkout.branch) == "string" and checkout.branch or ""
+      -- The record whose directory IS the main checkout: its refusal says so,
+      -- rather than pointing at a sibling of the checkout it is.
+      local primary = path == tostring(main or "")
+      if branch ~= "" then
+        taken[#taken + 1] =
+          { name = branch, dir = dir, is_branch = true, primary = primary }
+      else
+        taken[#taken + 1] = { name = dir, dir = dir, primary = primary }
+      end
+    end
+  end
+  return taken
+end
+
+-- Whether git would accept this as a branch name, asked of git itself -- in a jj
+-- checkout too, because git's own rule is the validator both VCSs share. It is a
+-- read, so it carries --no-optional-locks like every other one: a colocated jj
+-- checkout's git must never take a lock just to answer a question.
+--
+-- The reply is compared with the name that went in because check-ref-format
 -- *expands* a name like @{-1} and prints what it resolved to: only an answer
 -- equal to the input says the input is a branch name.
 local function branch_problem(name, cwd)
   if name == "" then
     return "the branch name is empty"
   end
-  local reply, reason = run({ "git", "check-ref-format", "--branch", name }, cwd)
+  local reply, reason = run(
+    { "git", "--no-optional-locks", "check-ref-format", "--branch", name }, cwd)
   if reply == nil then
     return "could not check the branch name " .. name .. ": " .. tostring(reason)
   end
@@ -939,21 +1441,28 @@ local function branch_problem(name, cwd)
   return nil
 end
 
--- Whether this wt switch knows `--path`, which worktrunk calls experimental. A
--- wt from before it would ignore the flag and put the worktree wherever its
--- template says, so a worktree name is refused with a message rather than
--- quietly dropped.
-local function switch_takes_path(main)
-  local reply, reason = run_in_shell("wt switch --help", main)
-  if reply == nil then
-    return false, "could not ask wt switch whether it takes --path: " .. tostring(reason)
+-- Whether this project already has the branch -- or, in a jj project, the
+-- bookmark -- under this name, which is what decides between a create and an
+-- attach: a git create of a name that exists fails with git's own words, and a
+-- jj create of a bookmark that exists fails in the one step after the workspace
+-- is already there. Both probes run in the login shell like every other driver
+-- here, because jj is on the shell's PATH and not on Rex's.
+--
+-- git's answer is `rev-parse --verify --quiet refs/heads/<branch>`: the only
+-- read of the two that has no side effect and no lock, so it carries
+-- --no-optional-locks like every other read in this module. jj's is
+-- `bookmark list <branch>`, which takes the name as a pattern kind of its own --
+-- a plain word matches exactly, never as a prefix -- and prints one line per
+-- bookmark it matched. Either reply is read by M.name_taken, whose three
+-- answers are pinned in test/pure_test.lua.
+local function branch_taken(vcs, branch, cwd)
+  if vcs == "jj" then
+    return M.name_taken(run_in_shell(
+      "jj bookmark list " .. quote(branch) .. " -T " .. quote('name ++ "\\n"'), cwd))
   end
-  local help = tostring(reply.stdout or "") .. "\n" .. tostring(reply.stderr or "")
-  if help:find("%-%-path") == nil then
-    return false, "this wt switch has no --path, so a worktree name cannot be used; "
-      .. "worktrunk 0.82 or later has it"
-  end
-  return true
+  return M.name_taken(run_in_shell(
+    "git --no-optional-locks rev-parse --verify --quiet "
+      .. quote("refs/heads/" .. branch), cwd))
 end
 
 -- The state directory and file this host's environment names, which is where the
@@ -964,6 +1473,15 @@ local function state_dir()
   local xdg = os and os.getenv and os.getenv("XDG_STATE_HOME")
   local home = os and os.getenv and os.getenv("HOME")
   return M.state_dir_for(xdg, home)
+end
+
+-- The one file in it, from the same two variables: the rule for where it lives
+-- is M.state_file_for's, asked here so that the read and the read-back of a
+-- memory cannot disagree about the path.
+local function state_file()
+  local xdg = os and os.getenv and os.getenv("XDG_STATE_HOME")
+  local home = os and os.getenv and os.getenv("HOME")
+  return M.state_file_for(xdg, home)
 end
 
 -- io is not there in every host Rex embeds (a sandboxed script has none of it),
@@ -991,7 +1509,7 @@ local remembered_here = nil
 function M.remembered_agent(names)
   local name = remembered_here
   if name == nil then
-    local file = open_file(state_dir() .. "/state", "r")
+    local file = open_file(state_file(), "r")
     if file ~= nil then
       local text = file:read("*a") or ""
       file:close()
@@ -1025,7 +1543,7 @@ function M.remember_agent(name)
   if type(rex) == "table" and rex.exec ~= nil then
     pcall(rex.exec, { "mkdir", "-p", dir })
   end
-  local file = open_file(dir .. "/state", "w")
+  local file = open_file(state_file(), "w")
   if file == nil then
     return false
   end
@@ -1074,18 +1592,21 @@ local function attach_session(session_id)
   return windows
 end
 
--- The project's session, made when it is not there yet with one tab called
--- main in the main worktree: that is the convention the rest of the flow
--- assumes, so a project opened here for the first time starts out right.
-local function session_to_use(project, main)
+-- The project's session when it is already there, listed rather than made: nil
+-- means this project has none yet, and a second value says so when the list
+-- itself could not be read -- which is a refusal, not an empty answer.
+local function existing_session(project)
   local listed, list_reason = call("session.list")
   if listed == nil then
     return nil, "could not list Rex's sessions: " .. list_reason
   end
-  local found = M.session_for(listed.sessions, project)
-  if found ~= nil then
-    return found
-  end
+  return M.session_for(listed.sessions, project), nil
+end
+
+-- The project's session, made with one tab called main in the main worktree:
+-- that is the convention the rest of the flow assumes, so a project opened here
+-- for the first time starts out right.
+local function create_session(project, main)
   local created, create_reason = call("session.create", {
     label = project,
     initial_windows = {
@@ -1171,35 +1692,120 @@ local function show_session(ctx, session_id, window_id)
 end
 
 -- The second half of the flow, where the questions have been answered: the
--- project's session, the tab named after the branch, the claim, and the switch
--- inside the tab. It runs in the project's root and its main worktree rather
+-- project's session, the tab named after the branch, the claim, and the create
+-- inside the tab. It runs in the project's root and its main checkout rather
 -- than anywhere the key was pressed, so the tab and every bd call are in the one
 -- directory the database is reachable from.
+-- The order is the safety, and it is three refusals before anything is made.
+-- The project's session is listed but not created, and if it is already there
+-- it is attached so a branch that already has a tab returns that tab and
+-- nothing else happens -- the repeat press, found first because its own
+-- checkout is one of the names the guard below reads. Then the checkout's name
+-- and directory are decided, which is where a name the project already has is
+-- refused, and then whether the name is already a branch, which is the one
+-- question that turns the tab's create into an attach. Only after all three is
+-- the session made (when the project had none), the bead claimed, and the tab
+-- made: a refused name leaves nothing behind.
 local function start_work(ctx, project, answers)
   local main, branch = project.main, answers.branch
 
-  local session, session_reason = session_to_use(project.name, main)
-  if session == nil then
+  local session, session_reason = existing_session(project.name)
+  if session_reason ~= nil then
     error(session_reason, 0)
   end
-  local windows, attach_reason = attach_session(session)
-  if windows == nil then
-    error("could not attach to the " .. project.name .. " session: " .. attach_reason, 0)
+
+  -- Attach, or the refusal that names what could not be reached. A session that
+  -- was already there is attached so its tabs can be read; a session this call
+  -- had to make is attached so the window further down can be made in it.
+  local function attached(session_id)
+    local windows, attach_reason = attach_session(session_id)
+    if windows == nil then
+      error("could not attach to the " .. project.name .. " session: " .. attach_reason, 0)
+    end
+    return windows
   end
 
   -- A second press for the same branch finds its tab here: one tab, one worktree
-  -- and one claim, whatever the questions were answered with.
-  local existing = M.find_tab(windows, branch)
-  if existing ~= nil then
-    local show_reason = show_session(ctx, session, existing)
-    if show_reason ~= nil then
-      error("could not show " .. branch .. ": " .. show_reason, 0)
+  -- and one claim, whatever the questions were answered with. This runs before
+  -- the name is judged below, because a name that is taken by this branch's own
+  -- checkout is exactly what a repeat press looks like.
+  if session ~= nil then
+    local existing = M.find_tab(attached(session), branch)
+    if existing ~= nil then
+      local show_reason = show_session(ctx, session, existing)
+      if show_reason ~= nil then
+        error("could not show " .. branch .. ": " .. show_reason, 0)
+      end
+      return { window_id = existing, created = false }
     end
-    return { window_id = existing, created = false }
+  end
+
+  -- The checkout's name and directory, decided here rather than with the
+  -- questions: the tab this branch would have was just found not to exist, so a
+  -- name that is taken belongs to some other checkout. A second press on the same
+  -- answers returned above, which is why its own checkout cannot refuse it. A
+  -- blank worktree answer is the branch's own directory name.
+  local wanted = answers.worktree
+  if type(wanted) ~= "string" or wanted == "" then
+    wanted = branch
+  end
+  local name, name_reason = M.worktree_name(
+    wanted, taken_checkouts(project.checkouts, main))
+  if name == nil then
+    error(name_reason, 0)
+  end
+  local path = M.workspace_dir(main, name)
+  if path == nil then
+    error("could not decide where " .. name .. " would go: the main checkout is " .. main
+      .. ", which this flow cannot put a directory beside; start the flow from a"
+      .. " checkout whose main worktree is a directory of its own", 0)
+  end
+
+  -- Whether this name is already a branch -- or a bookmark -- here, which is the
+  -- one thing that turns the tab's create into an attach. It is asked after the
+  -- guard above and not before it: a name whose directory is taken is a
+  -- directory problem, refused in this flow's own words, while a name that
+  -- exists only as a branch is a checkout waiting to be attached. Read from the
+  -- main checkout, so the branch is the one this project's repository has.
+  local taken = branch_taken(project.vcs, branch, main)
+
+  -- What the wrapper is told the ref and mode are. An attach starts from the
+  -- branch itself in a jj project, because there the ref is what the new
+  -- workspace's working copy sits on and the bookmark step a create does is
+  -- exactly the step an attach skips; git's attach names the branch on its own
+  -- (`git worktree add <path> <branch>`), so git ignores the ref word -- and it
+  -- gets no remote either, because a fetch there would freshen a ref the tab
+  -- never uses and could print "starts from origin/main as it is" over a tab
+  -- that starts from itself.
+  local ref, ref_remote = answers.base, answers.base_remote
+  if taken then
+    ref_remote = nil
+    if project.vcs == "jj" then
+      ref = branch
+    end
+  end
+
+  -- The project's session, made now if it had none. This is after the guard and
+  -- after the probe on purpose: a refused name leaves no session behind, where a
+  -- session made first would leave one holding a main tab for work that never
+  -- started. Attaching it is not optional -- a window is made in the session the
+  -- connection is attached to -- and a session made here has no tab to find, so
+  -- its view is not read.
+  if session == nil then
+    local made, made_reason = create_session(project.name, main)
+    if made == nil then
+      error(made_reason, 0)
+    end
+    session = made
+    attached(session)
   end
 
   -- The bead is claimed before the tab exists, so an agent never starts on a
-  -- bead that is not its own: a claim that fails leaves nothing behind.
+  -- bead that is not its own. The claim comes after the attach above rather
+  -- than before it: an attach that fails is the app not talking at all, and a
+  -- bead already claimed for a tab nobody could make is a bead left in progress
+  -- with nothing working on it. A claim that fails, in turn, leaves nothing
+  -- behind but a session this project is meant to have anyway.
   local bead = answers.bead
   if type(bead) == "string" and bead ~= "" then
     local claim_reason = claim_bead(bead, main)
@@ -1216,7 +1822,23 @@ local function start_work(ctx, project, answers)
       label = branch,
       options = {
         cwd = main,
-        command = M.new_tab_argv(project.name, answers),
+        -- Which vcs mutates the new checkout, the name it is registered under,
+        -- and the directory it is made at: all decided before this tab existed,
+        -- so the wrapper is given them rather than reading them back.
+        command = M.new_tab_argv(project.name, {
+          bead = answers.bead,
+          title = answers.title,
+          branch = branch,
+          vcs = project.vcs,
+          name = name,
+          path = path,
+          create = not taken,
+          base = ref,
+          base_remote = ref_remote,
+          agent = answers.agent,
+          prompt = answers.prompt,
+          blank = answers.blank,
+        }),
         -- Nothing keeps the pane open: the command it runs ends in a login
         -- shell, so the pane lives as long as that shell does and the tab closes
         -- when the user leaves it. A kept-open pane with no program in it is
@@ -1287,8 +1909,12 @@ end
 --   rex do work_new bead= branch=feat/x worktree= base=@ agent=pi prompt=
 --
 -- An empty string is an answer where it means something: bead = "" is no bead,
--- agent = "" starts none, worktree = "" lets worktrunk name the directory, and
+-- agent = "" starts none, worktree = "" is the branch's own directory name, and
 -- prompt = "" says nothing to the agent.
+--
+-- The answers that leave here are the six questions' own, plus the worktree name.
+-- What that name becomes -- its directory, and whether the project already has
+-- it -- is start_work's, because only there is the tab known not to exist.
 function M.work_new(ctx, args)
   ctx = ctx or {}
   args = args or {}
@@ -1300,6 +1926,12 @@ function M.work_new(ctx, args)
   local project, reason = M.project_for(cwd)
   if project == nil then
     error(reason, 0)
+  end
+  -- A detection that had to change something says so, in this run's own voice
+  -- and once: the notice belongs to the call that made the change, and a person
+  -- who never saw it would have a converted checkout and no idea why.
+  for _, notice in ipairs(project.notices or {}) do
+    rex.log("info", notice)
   end
   local beads, beads_reason = M.has_beads(project.main)
   if not beads then
@@ -1344,7 +1976,7 @@ function M.work_new(ctx, args)
   -- The bases are read before the branch is asked for, so that question can say
   -- what the new branch will start from; which of them is the answer is settled
   -- at (d).
-  local bases, bases_reason = base_choices(project.main)
+  local bases, bases_reason = base_choices(project.main, project.vcs)
   if bases == nil then
     error(bases_reason, 0)
   end
@@ -1356,7 +1988,7 @@ function M.work_new(ctx, args)
     local opening = bases[1] and bases[1].ref or ""
     local text = answered("the branch question", rex.ui.input{
       title = "Branch for the new worktree",
-      placeholder = opening ~= "" and ("starts from " .. opening) or "starts from worktrunk's default",
+      placeholder = opening ~= "" and ("starts from " .. opening) or "starts from no base",
       value = branch_default(project.main, bead, issue_type),
       confirm = "Create branch",
     })
@@ -1370,14 +2002,16 @@ function M.work_new(ctx, args)
     error(branch_reason, 0)
   end
 
-  -- c. The worktree: a name, never a path. Blank is worktrunk's own
-  -- worktree-path template, which is what the tab did before this question
-  -- existed.
+  -- c. The worktree: the name the checkout is made under. The question opens on
+  -- the branch's own directory name, and a blank answer means that name; a name
+  -- of its own is allowed and is still a name rather than a path. Which directory
+  -- that name becomes, and whether it is one this project already has, is decided
+  -- in start_work, once the tab is known not to exist yet.
   local worktree = args.worktree
   if worktree == nil then
     local text = answered("the worktree question", rex.ui.input{
       title = "Worktree name",
-      placeholder = "blank lets worktrunk name it",
+      placeholder = "blank means " .. M.sanitize_branch(branch),
       value = M.sanitize_branch(branch),
       confirm = "Use this worktree name",
     })
@@ -1391,15 +2025,10 @@ function M.work_new(ctx, args)
     if problem ~= nil then
       error(problem, 0)
     end
-    local supported, why = switch_takes_path(project.main)
-    if not supported then
-      error(why, 0)
-    end
   end
-
   -- d. The base: one of the rows, the first of which is the one a bare Return
-  -- takes. An empty ref is worktrunk's own choice, and travels as false so the
-  -- configured base cannot speak in its place.
+  -- takes. Every row names a ref, so the tab is given that ref; there is no
+  -- "let the tool choose" answer left to travel as anything else.
   local base, base_remote = args.base, args.base_remote
   if base == nil then
     local choice = answered("the base question", rex.ui.pick{
@@ -1413,12 +2042,12 @@ function M.work_new(ctx, args)
     end
     local row = bases[1] or { ref = "", remote = "" }
     for _, candidate in ipairs(bases) do
-      if (candidate.ref ~= "" and candidate.ref or M.WT_DEFAULT) == choice then
+      if candidate.ref == choice then
         row = candidate
         break
       end
     end
-    base = row.ref ~= "" and row.ref or false
+    base = row.ref
     base_remote = row.remote ~= "" and row.remote or nil
   end
 
@@ -1482,6 +2111,8 @@ function M.work_new(ctx, args)
     bead = bead,
     title = title,
     branch = branch,
+    -- The name the checkout is made under, or "" for the branch's own: start_work
+    -- turns it into a directory once it knows the tab is not already there.
     worktree = worktree,
     base = base,
     base_remote = base_remote,
@@ -1551,13 +2182,13 @@ function M.setup(opts)
         bead = { type = "string" },
         title = { type = "string" },
         branch = { type = "string" },
-        -- A directory name, or the empty string to let worktrunk name it.
+        -- A directory name, or the empty string for the branch's own.
         worktree = { type = "string" },
-        -- The base is three-valued here too: a string is the ref to create
-        -- from, false is worktrunk's own default (no --base word at all), and
-        -- absent is a question to ask. The remote is present only for a
-        -- remote-tracking ref.
-        base = { type = { "string", "boolean" } },
+        -- The base a new branch starts from: a string is the ref to create
+        -- from, the empty string names none (the base checkout's HEAD is what
+        -- starts the work), and absent is a question to ask. The remote is
+        -- present only for a ref that lives on one.
+        base = { type = "string" },
         base_remote = { type = "string" },
         -- An empty string is the "(none)" row: a worktree and a shell.
         agent = { type = "string" },
