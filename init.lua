@@ -138,8 +138,11 @@ function M.vcs_state(jj, git)
   -- so that is a refusal rather than a fall-through.
   if type(jj) == "table" and jj.code == 0 then
     if jj_root == nil then
+      -- jj ran and exited 0, so no floor and no install is the remedy here: it
+      -- answered about a directory and named nothing, and asking it the same
+      -- question by hand is what shows what it really said.
       return nil, "jj answered but named no workspace root, so this directory's VCS"
-        .. " cannot be decided; check that jj " .. JJ_FLOOR .. " or newer is installed"
+        .. " cannot be decided; run jj workspace root in it to see what jj answers"
     end
     return { vcs = "jj", root = jj_root }
   end
@@ -210,9 +213,12 @@ end
 -- in. The name is a branch, so it becomes a directory by the same rule every
 -- other name in this flow does.
 --
--- Nil when `main` is no directory this can sit beside -- empty, not there, or
--- with a trailing slash -- because a made-up path would hand the create step a
--- directory nobody chose, and the caller has a question to ask instead.
+-- Nil when `main` holds no directory part to sit beside -- empty, a single
+-- segment like `main`, or a path with a trailing slash -- because a made-up
+-- path would hand the create step a directory nobody chose, and the caller has
+-- a question to ask instead. This is a pattern match and nothing more: it never
+-- asks the filesystem whether `main` is there, so a `main` that does not exist
+-- names a sibling path all the same.
 function M.workspace_dir(main, name)
   local parent = tostring(main or ""):match("^(.*)/[^/]+$")
   if parent == nil then
@@ -424,8 +430,10 @@ function M.random_branch_name(pick)
 end
 
 -- The directory name a branch becomes: a branch is not a path, so every
--- separator becomes a dash. It is what the worktree question opens on, and
--- what the answers carry as the checkout's name.
+-- separator becomes a dash. It is what the worktree question opens on, and it
+-- is the name the tab's argv carries once the answer is taken -- the token
+-- between the vcs and the path -- so the wrapper registers the checkout under
+-- the name a human saw rather than re-deriving it.
 function M.sanitize_branch(branch)
   return (tostring(branch or ""):gsub("[/\\:]", "-"))
 end
@@ -451,7 +459,8 @@ end
 -- beside its main checkout, as records of the form
 --
 --   { name = <the branch, or the directory when nothing names a branch there>,
---     dir = <the directory it really lives in>, is_branch = <true for a branch> }
+--     dir = <the directory it really lives in>, is_branch = <true for a branch> },
+--     primary = <true for the checkout main itself> }
 --
 -- Two things are refused, and they are different things. A name is already
 -- checked out when it is a branch that lives beside this checkout: the person
@@ -471,11 +480,16 @@ function M.worktree_name(name, taken)
   for _, used in ipairs(taken or {}) do
     local other = tostring(used.name or "")
     local dir = tostring(used.dir or wanted)
-    -- The same branch, already checked out: the remedy is to open that checkout
-    -- rather than to name this work something else.
     if used.is_branch == true and other == tostring(name) then
-      return nil, other .. " is already checked out at " .. dir .. " beside the main"
-        .. " checkout; open that checkout instead of making a second one"
+      -- The checkout is beside main only when it is not main: a project whose
+      -- own branch is checked out in its primary checkout would otherwise read
+      -- "checked out at main beside the main checkout".
+      local where = " at " .. dir .. " beside the main checkout"
+      if used.primary == true then
+        where = " at the main checkout itself"
+      end
+      return nil, other .. " is already checked out" .. where
+        .. "; open that checkout instead of making a second one"
     end
     if dir == wanted then
       local remedy = "so no worktree was made; give this work a name of its own"
@@ -491,7 +505,6 @@ function M.worktree_name(name, taken)
   return wanted
 end
 
--- Whether a probe's reply says the name it was asked about is already a branch.
 -- Whether a probe's reply says the name it was asked about is already a branch.
 -- Both probes answer a name that exists with something on stdout and a name
 -- nobody has with nothing there, and their exit codes say the opposite of each
@@ -821,6 +834,13 @@ fi
 # to the new workspace's commit. A cd that could not enter the workspace says
 # that instead, and cannot promise the workspace is there, so its remedy asks
 # first.
+#
+# `set` is the remedy for a bookmark that exists, and it only moves forward: when
+# that bookmark is AHEAD of the new workspace's `@` -- the branch was made
+# own hint then names `--allow-backwards`. The printed remedy stays the plain
+# `set` on purpose: the line a person reads has to be the command that works in
+# the case this step really meets, and the one that needs `--allow-backwards` is
+# jj telling its own user what to add.
 if [ "$vcs" = jj ] && [ "$mode" = create ]; then
   name_branch
   named=$?
@@ -1137,8 +1157,16 @@ function M.project_for(cwd)
   -- A probe that did not run or did not answer is a refusal by name and floor, not
   -- a "no": nothing below resolves the directory on the other tool's behalf, or a
   -- machine with no jj would read as a plain git wrapper.
+  --
+  -- A jj that ran, exited 0 and named no root is the third way vcs_state refuses,
+  -- and it is a refusal here too: the directory is a jj that said nothing about
+  -- it, so the bare-root branch below must not read a listing on its behalf. Only
+  -- a directory NEITHER probe named is a candidate for the wrapper's bare root --
+  -- which is the answer both probes give there, each with a diagnosis of its own
+  -- rather than with a silence.
   local refused = probe_refusal("jj", jj, JJ_FLOOR) ~= nil
     or probe_refusal("git", git, GIT_FLOOR) ~= nil
+    or (type(jj) == "table" and jj.code == 0 and probe_root(jj) == nil)
   local state, why = M.vcs_state(jj, git)
   if state == nil and refused then
     return nil, why
@@ -1356,12 +1384,19 @@ local function taken_checkouts(checkouts, main)
   for _, checkout in ipairs(checkouts or {}) do
     local path = tostring(checkout.path or "")
     local dir_parent, dir = path:match("^(.*)/([^/]+)$")
+    -- The record for the main checkout itself is taken too -- it is a checkout
+    -- beside its own parent like any other -- so a refusal about it must not say
+    -- it lives "beside" itself; `primary` is how the message tells them apart.
     if parent ~= nil and dir ~= nil and dir_parent == parent then
       local branch = type(checkout.branch) == "string" and checkout.branch or ""
+      -- The record whose directory IS the main checkout: its refusal says so,
+      -- rather than pointing at a sibling of the checkout it is.
+      local primary = path == tostring(main or "")
       if branch ~= "" then
-        taken[#taken + 1] = { name = branch, dir = dir, is_branch = true }
+        taken[#taken + 1] =
+          { name = branch, dir = dir, is_branch = true, primary = primary }
       else
-        taken[#taken + 1] = { name = dir, dir = dir }
+        taken[#taken + 1] = { name = dir, dir = dir, primary = primary }
       end
     end
   end

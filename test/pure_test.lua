@@ -229,7 +229,11 @@ do
     { { name = "feat/x", dir = "feat-x", is_branch = true } })
   eq("a name whose directory a checkout already has is refused", name, nil)
   contains("the refusal names the branch that already has it", why, "feat/x")
-  contains("the refusal names the name that was asked for", why, "feat-x")
+  -- The needle is the sentence the asked-for name appears in, not the bare
+  -- "feat-x": the directory is feat-x too, so "feat-x" alone would pass for the
+  -- directory being named and prove nothing about the request.
+  contains("the refusal names the name that was asked for", why,
+    "and feat-x would be that")
   contains("the refusal names the directory", why, "directory feat-x")
   contains("the refusal says what to do about it", why, "a name of its own")
 
@@ -252,6 +256,16 @@ do
   contains("the refusal names the branch", same_why, "feat/826")
   contains("the refusal names the directory it really lives in", same_why, "at main")
   contains("the refusal sends the person to that checkout", same_why, "open that checkout")
+
+  -- The checkout that IS the main checkout says so: "beside the main checkout"
+  -- about main itself would point the reader at a sibling that does not exist.
+  local here, here_why = M.worktree_name("main",
+    { { name = "main", dir = "main", is_branch = true, primary = true } })
+  eq("a branch checked out in the main checkout is refused", here, nil)
+  contains("the refusal says the checkout is the main one", here_why,
+    "at the main checkout itself")
+  eq("the refusal does not call main its own sibling",
+    (here_why or ""):find("beside the main checkout", 1, true), nil)
 end
 
 -- Whether a name is already a branch, read from a probe's own reply. There are

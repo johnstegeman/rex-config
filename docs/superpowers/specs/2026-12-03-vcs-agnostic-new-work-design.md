@@ -150,8 +150,10 @@ adopts the refusals that keep an agent out of the wrong directory, and states th
 scope rather than discovering it later:
 
 **In scope** — a failed jj probe over a `.jj` (a broken `JJ_CONFIG`, or jj missing entirely) is a
-loud error carrying jj's own stderr, never `{vcs: "git"}`; a bare start point is refused; a probe
-that could not run at all (127, 124) is not a "no".
+loud error carrying jj's own stderr, never `{vcs: "git"}`; a bare start point is refused unless
+the worktree listing resolves it (a bare wrapper root is one the flow is started from, and its
+own first record is the repository the checkouts hang off); a probe that could not run at all
+(127, 124) is not a "no".
 
 **Out of scope, with the divergence named** — the parent-`.jj` second notice (a `.jj` above the
 checkout that makes git see a repository the checkout is not in), the nested-checkout refusal (a

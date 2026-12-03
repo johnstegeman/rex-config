@@ -503,6 +503,22 @@ eq("the wrapper root is listed from the directory that was probed",
 eq("the wrapper root is named from there too", call_with(stub, GIT_COMMON).cwd,
   "/x/pmm-iris")
 
+-- A jj that ran, exited 0 and named no root is a refusal of its own, and it is
+-- not the wrapper's bare root: jj said this directory is its and named nothing,
+-- so the listing is never read on its behalf. The refusal is vcs_state's, so the
+-- remedy is the one that fits a jj which demonstrably ran -- look again, not
+-- install a newer one.
+stub = project_stub{ jj = { ok = true, code = 0, stdout = "", stderr = "" } }
+stub.exec_replies[GIT_TOPLEVEL] = { ok = false, code = 128, stdout = "",
+  stderr = "fatal: this operation must be run in a work tree\n" }
+local silent, silent_message = M.project_for("/x/pmm-iris")
+eq("a jj that names no root is not a bare wrapper root", silent, nil)
+contains("a jj that names no root says what jj answered", silent_message,
+  "jj answered but named no workspace root")
+contains("a jj that ran prescribes no install", silent_message,
+  "run jj workspace root in it")
+eq("a jj that named no root never reaches the listing", times(stub, GIT_LISTING), 0)
+
 -- A directory git cannot name whose listing opens with a working tree is not a
 -- wrapper: there is no bare root for the worktrees to hang off, so the refusal
 -- stands rather than being answered with a made-up one.
