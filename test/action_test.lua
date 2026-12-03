@@ -860,6 +860,23 @@ do
   eq("a worktree name of its own decides the path", command[10], "/x/pmm-iris/side-quest")
 end
 
+-- A main checkout with no directory part has no sibling to give the new checkout,
+-- and a made-up path would hand the create a directory nobody chose. The listing
+-- says so by naming the checkout with a trailing slash; nothing is claimed or made.
+do
+  local stub = project_stub()
+  stub.on_exec("worktree list --porcelain", { ok = true, code = 0, stderr = "",
+    stdout = "worktree " .. MAIN .. "/\nHEAD abc\nbranch refs/heads/main\n" })
+  script(stub, answers())
+  local ok, message = pcall(in_memory, M.work_new, ctx(), {})
+  eq("a main checkout with no directory of its own fails", ok, false)
+  contains("that refusal names the name it could not place", message, "bug-58h")
+  contains("that refusal names the checkout", message, MAIN .. "/")
+  contains("that refusal says what to do", message, "start the flow from a checkout")
+  eq("that refusal claims nothing", ran(stub, "bd update"), false)
+  eq("that refusal makes no tab", #calls_to(stub, "session.new_window"), 0)
+end
+
 do
   local stub = project_stub()
   script(stub, answers{ [3] = "a/b" })
@@ -876,9 +893,7 @@ end
 do
   local stub = project_stub()
   local W = "worktree " .. ROOT .. "/feat-x\nHEAD abc\nbranch refs/heads/feat/x\n"
-  script(stub,
-    { M.NO_BEAD, "feat/x", "", "origin/main", "pi", "" },
-    { M.NO_BEAD, "feat-x", "" })
+  script(stub, { M.NO_BEAD, "feat/x", "", "origin/main", "pi", "" })
   local first = pcall(in_memory, M.work_new, ctx(), {})
   local tabs = #calls_to(stub, "session.new_window")
   eq("the first of two names that sanitize alike starts the work", first, true)
@@ -890,11 +905,15 @@ do
   stub.on_exec("worktree list --porcelain",
     { ok = true, code = 0, stdout = WRAPPER_LISTING .. W, stderr = "" })
 
+  -- The second press answers all six questions on a real bead, so the refusal has
+  -- to come from the guard: without it this run would claim the bead and make a
+  -- tab, and both of the assertions below would fail.
+  script(stub, answers{ [2] = "feat-x", [3] = "" })
   local ok, message = pcall(in_memory, M.work_new, ctx(), {})
   eq("the second name that becomes the same directory fails", ok, false)
   contains("the collision names the branch already at that directory", message, "feat/x")
   contains("the collision names the name that was asked for", message, "feat-x")
-  contains("the collision names the directory", message, "worktree directory feat-x")
+  contains("the collision names the directory", message, "checkout directory feat-x")
   contains("the collision says what to do about it", message, "a name of its own")
   eq("the collision claims nothing", ran(stub, "bd update"), false)
   eq("the collision makes no tab", #calls_to(stub, "session.new_window"), tabs)
@@ -1019,9 +1038,15 @@ do
 end
 
 -- A second press for the same branch finds its tab: one tab, one worktree and
--- one claim, whatever the questions were answered with.
+-- one claim, whatever the questions were answered with. The listing holds the
+-- checkout the first press made -- the branch's own directory, beside the main
+-- checkout -- because the tab is found before anything looks at names: a guard
+-- that ran first would refuse the branch that made the checkout.
 do
   local stub = project_stub()
+  stub.on_exec("worktree list --porcelain", { ok = true, code = 0, stderr = "",
+    stdout = WRAPPER_LISTING .. "worktree " .. ROOT .. "/bug-58h\nHEAD abc\n"
+      .. "branch refs/heads/" .. BRANCH .. "\n" })
   stub.call_replies["session.list"] = { sessions = { { session_id = "session:iris", label = PROJECT } } }
   stub.call_replies["session.attach"] = {
     client_id = "client:app",
@@ -1041,6 +1066,24 @@ do
   eq("a repeat press makes no tab", #calls_to(stub, "session.new_window"), 0)
   eq("a repeat press claims nothing", ran(stub, "bd update"), false)
   eq("a repeat press makes no session", #calls_to(stub, "session.create"), 0)
+  eq("a repeat press is not refused by the checkout it made", ok, true)
+end
+
+-- And with the tab closed but its checkout still there: the branch is checked
+-- out, so a second checkout of it is refused, and the refusal sends the person to
+-- the checkout that exists rather than asking for another name.
+do
+  local stub = project_stub()
+  stub.on_exec("worktree list --porcelain", { ok = true, code = 0, stderr = "",
+    stdout = WRAPPER_LISTING .. "worktree " .. ROOT .. "/bug-58h\nHEAD abc\n"
+      .. "branch refs/heads/" .. BRANCH .. "\n" })
+  script(stub, answers{ [3] = "" })
+  local ok, message = pcall(in_memory, M.work_new, ctx(), {})
+  eq("a branch whose tab is gone is refused a second checkout", ok, false)
+  contains("that refusal names the branch", message, BRANCH)
+  contains("that refusal names the directory it lives in", message, "at bug-58h")
+  contains("that refusal sends the person to the checkout", message, "open that checkout")
+  eq("that refusal claims nothing", ran(stub, "bd update"), false)
 end
 
 -- A session whose label merely starts with the project's name is not the

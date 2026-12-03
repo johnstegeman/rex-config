@@ -213,21 +213,45 @@ do
   eq("a branch's own directory name is the worktree name",
     M.worktree_name("feat/x", {}), "feat-x")
   eq("a name nothing else uses is its own directory",
-    M.worktree_name("feat/x", { "main", "bug-58h" }), "feat-x")
+    M.worktree_name("feat/x", { { name = "main", dir = "main", is_branch = true } }),
+    "feat-x")
 
-  -- The collision: a name already in use that becomes the same directory.
-  local name, why = M.worktree_name("feat/x", { "feat-x" })
-  eq("a name that would share a directory is refused", name, nil)
-  contains("the refusal names the directory", why, "feat-x")
-  contains("the refusal names the name that is already there", why, "feat-x")
-  contains("the refusal names the branch that was asked for", why, "feat/x")
+  -- A name is what a directory is made of, so an empty one is no directory at
+  -- all: the refusal says what to type instead.
+  local blank, blank_why = M.worktree_name("", {})
+  eq("an empty name is refused", blank, nil)
+  contains("the empty refusal says what to do", blank_why, "keep the branch's own")
+
+  -- One directory, two names: feat/x is checked out at feat-x, and a request for
+  -- feat-x would be that same directory. Both names are said, and so is the
+  -- directory, because that is the only way to see the collision.
+  local name, why = M.worktree_name("feat-x",
+    { { name = "feat/x", dir = "feat-x", is_branch = true } })
+  eq("a name whose directory a checkout already has is refused", name, nil)
+  contains("the refusal names the branch that already has it", why, "feat/x")
+  contains("the refusal names the name that was asked for", why, "feat-x")
+  contains("the refusal names the directory", why, "directory feat-x")
   contains("the refusal says what to do about it", why, "a name of its own")
 
-  -- The same name twice is still a collision: the directory is already there,
-  -- so the honest answer is that this project has it.
-  local same, same_why = M.worktree_name("feat-x", { "feat-x" })
-  eq("a name already in use is refused", same, nil)
-  contains("the refusal names the directory it clashes with", same_why, "feat-x")
+  -- A directory-only record -- a jj workspace is one -- has no branch to name, so
+  -- the refusal names the directory it holds and the branch that would have had
+  -- to live in it.
+  local detached, detached_why = M.worktree_name("feat/y",
+    { { name = "feat-y", dir = "feat-y" } })
+  eq("a directory this project already has is refused", detached, nil)
+  contains("the refusal names the branch that was asked for", detached_why, "feat/y")
+  contains("the refusal names the directory", detached_why, "directory feat-y")
+
+  -- The same branch, already checked out: no second checkout of it. The name and
+  -- the directory can differ -- this workspace's own branch lives in main -- so
+  -- the directory the refusal names has to be the real one, and the remedy is the
+  -- checkout that exists rather than a name of its own.
+  local same, same_why = M.worktree_name("feat/826",
+    { { name = "feat/826", dir = "main", is_branch = true } })
+  eq("a branch that is already checked out is refused", same, nil)
+  contains("the refusal names the branch", same_why, "feat/826")
+  contains("the refusal names the directory it really lives in", same_why, "at main")
+  contains("the refusal sends the person to that checkout", same_why, "open that checkout")
 end
 
 -- A branch with no bead to name it: a name and not a number, and one a test can

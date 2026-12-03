@@ -431,31 +431,47 @@ function M.worktree_problem(name)
   return nil
 end
 
--- The directory name `branch` becomes, or nil and the message that refuses it.
+-- The directory name `name` becomes, or nil and the message that refuses it.
 --
--- `taken` is the names this project's checkouts already answer to -- each one's
--- directory, and the branch that lives there. The comparison is between
--- sanitized names, because that is what decides a directory: `feat/x` and
--- `feat-x` are two branches and one directory, so the second of them would be
--- created on top of the first or would find the first's checkout in its way.
--- Refusing it here, before anything is created, is what keeps a collision from
--- being discovered by a tool halfway through -- and the message names both
--- names and the directory they share, because that is the only way to see it.
-function M.worktree_name(branch, taken)
-  local wanted = M.sanitize_branch(branch)
+-- `name` is the name the checkout would be made under: the branch, or the
+-- worktree answer when there is one. `taken` is what the project already has
+-- beside its main checkout, as records of the form
+--
+--   { name = <the branch, or the directory when nothing names a branch there>,
+--     dir = <the directory it really lives in>, is_branch = <true for a branch> }
+--
+-- Two things are refused, and they are different things. A name is already
+-- checked out when it is a branch that lives beside this checkout: the person
+-- wants that checkout, not a second one. And a name becomes a directory, so a
+-- name whose directory is one a checkout already lives in cannot be made --
+-- `feat/x` in `feat-x` and a request for `feat-x` are one directory and two
+-- names, and the message says both of them and where the first really lives.
+--
+-- Neither refusal reads a tool's reply halfway through: the names and the
+-- directories are known before anything is created.
+function M.worktree_name(name, taken)
+  local wanted = M.sanitize_branch(name)
   if wanted == "" then
-    return nil, "a branch name is what becomes the worktree's directory, and this one"
-      .. " is empty"
+    return nil, "a worktree name becomes a directory, and this one is empty; type a name"
+      .. " or keep the branch's own"
   end
   for _, used in ipairs(taken or {}) do
-    if M.sanitize_branch(used) == wanted then
-      local remedy = "so no worktree was made; give this branch a name of its own"
-      if tostring(used) == tostring(branch) then
-        return nil, tostring(branch) .. " is already the worktree directory " .. wanted
-          .. " beside the main checkout, " .. remedy
+    local other = tostring(used.name or "")
+    local dir = tostring(used.dir or wanted)
+    -- The same branch, already checked out: the remedy is to open that checkout
+    -- rather than to name this work something else.
+    if used.is_branch == true and other == tostring(name) then
+      return nil, other .. " is already checked out at " .. dir .. " beside the main"
+        .. " checkout; open that checkout instead of making a second one"
+    end
+    if dir == wanted then
+      local remedy = "so no worktree was made; give this work a name of its own"
+      if other ~= tostring(name) then
+        return nil, other .. " already has the checkout directory " .. dir
+          .. " beside the main checkout, and " .. tostring(name) .. " would be that"
+          .. " same directory, " .. remedy
       end
-      return nil, tostring(used) .. " and " .. tostring(branch)
-        .. " would both be the worktree directory " .. wanted .. " beside the main"
+      return nil, "the directory " .. dir .. " beside the main checkout is already a"
         .. " checkout, " .. remedy
     end
   end
@@ -1288,30 +1304,34 @@ local function branch_default(main, bead, issue_type)
   return (tostring(reply.stdout or ""):gsub("%s+$", ""))
 end
 
--- The names this project's checkouts already answer to, which is what a new
--- worktree's directory must not be. Every record beside the main checkout
--- contributes its directory, and the branch that lives there when git named one
--- -- so a collision can name both names rather than only the directory. A jj
--- workspace is a detached record with no branch, and its directory is the name
--- it answers to, because that is the name jj registered the workspace under.
+-- The checkouts this project already has beside its main checkout, as records of
+-- the name each one answers to and the directory it really lives in: a branch
+-- record names the branch and the directory, which a worktree name of its own can
+-- make different from the branch's own, and a directory-only record names the
+-- directory twice, because nothing there names a branch -- a jj workspace is
+-- listed as detached, and it is registered under its directory name.
 --
--- Only the records beside the main checkout count: the new directory is that
--- directory's sibling, so a checkout sharing its name somewhere else in the tree
--- is no collision at all, and refusing it would be a refusal nobody could act on.
-local function taken_names(checkouts, main)
+-- Only the records beside the main checkout are taken, because the new directory
+-- is that directory's sibling: a checkout sharing a name elsewhere in the tree is
+-- no collision at all. A jj workspace created somewhere else is likewise not
+-- listed here, and its name -- which jj keeps unique -- is the create's to refuse
+-- at create time, in the pane, with jj's own words.
+local function taken_checkouts(checkouts, main)
   local parent = tostring(main or ""):match("^(.*)/[^/]+$")
-  local names = {}
+  local taken = {}
   for _, checkout in ipairs(checkouts or {}) do
     local path = tostring(checkout.path or "")
     local dir_parent, dir = path:match("^(.*)/([^/]+)$")
     if parent ~= nil and dir ~= nil and dir_parent == parent then
-      if type(checkout.branch) == "string" and checkout.branch ~= "" then
-        names[#names + 1] = checkout.branch
+      local branch = type(checkout.branch) == "string" and checkout.branch or ""
+      if branch ~= "" then
+        taken[#taken + 1] = { name = branch, dir = dir, is_branch = true }
+      else
+        taken[#taken + 1] = { name = dir, dir = dir }
       end
-      names[#names + 1] = dir
     end
   end
-  return names
+  return taken
 end
 
 -- Whether git would accept this as a branch name, asked of git itself -- in a jj
@@ -1559,6 +1579,11 @@ end
 -- inside the tab. It runs in the project's root and its main checkout rather
 -- than anywhere the key was pressed, so the tab and every bd call are in the one
 -- directory the database is reachable from.
+--
+-- The order is the safety: the session is attached first, so a branch that
+-- already has a tab returns that tab and nothing else happens; then the
+-- checkout's name and directory are decided, which is where a name the project
+-- already has is refused, before the claim and before the tab exist.
 local function start_work(ctx, project, answers)
   local main, branch = project.main, answers.branch
 
@@ -1582,6 +1607,27 @@ local function start_work(ctx, project, answers)
     return { window_id = existing, created = false }
   end
 
+  -- The checkout's name and directory, decided here rather than with the
+  -- questions: the tab this branch would have was just found not to exist, so a
+  -- name that is taken belongs to some other checkout. A second press on the same
+  -- answers returned above, which is why its own checkout cannot refuse it. A
+  -- blank worktree answer is the branch's own directory name.
+  local wanted = answers.worktree
+  if type(wanted) ~= "string" or wanted == "" then
+    wanted = branch
+  end
+  local name, name_reason = M.worktree_name(
+    wanted, taken_checkouts(project.checkouts, main))
+  if name == nil then
+    error(name_reason, 0)
+  end
+  local path = M.workspace_dir(main, name)
+  if path == nil then
+    error("could not decide where " .. name .. " would go: the main checkout is " .. main
+      .. ", which this flow cannot put a directory beside; start the flow from a"
+      .. " checkout whose main worktree is a directory of its own", 0)
+  end
+
   -- The bead is claimed before the tab exists, so an agent never starts on a
   -- bead that is not its own: a claim that fails leaves nothing behind.
   local bead = answers.bead
@@ -1600,7 +1646,23 @@ local function start_work(ctx, project, answers)
       label = branch,
       options = {
         cwd = main,
-        command = M.new_tab_argv(project.name, answers),
+        -- Which vcs mutates the new checkout, the name it is registered under,
+        -- and the directory it is made at: all decided before this tab existed,
+        -- so the wrapper is given them rather than reading them back.
+        command = M.new_tab_argv(project.name, {
+          bead = answers.bead,
+          title = answers.title,
+          branch = branch,
+          vcs = project.vcs,
+          name = name,
+          path = path,
+          create = true,
+          base = answers.base,
+          base_remote = answers.base_remote,
+          agent = answers.agent,
+          prompt = answers.prompt,
+          blank = answers.blank,
+        }),
         -- Nothing keeps the pane open: the command it runs ends in a login
         -- shell, so the pane lives as long as that shell does and the tab closes
         -- when the user leaves it. A kept-open pane with no program in it is
@@ -1674,9 +1736,9 @@ end
 -- agent = "" starts none, worktree = "" is the branch's own directory name, and
 -- prompt = "" says nothing to the agent.
 --
--- The answers that leave here carry the checkout's vcs, name and path as well as
--- the six questions' own: the directory is decided here, before the tab exists,
--- so the tab is given it rather than reading it back out of a tool's reply.
+-- The answers that leave here are the six questions' own, plus the worktree name.
+-- What that name becomes -- its directory, and whether the project already has
+-- it -- is start_work's, because only there is the tab known not to exist.
 function M.work_new(ctx, args)
   ctx = ctx or {}
   args = args or {}
@@ -1764,11 +1826,11 @@ function M.work_new(ctx, args)
     error(branch_reason, 0)
   end
 
-  -- c. The worktree: the directory the checkout is made at, decided here and
-  -- before anything is created. The question opens on the branch's own directory
-  -- name, and a blank answer means that name; a name of its own is allowed and is
-  -- still a name rather than a path. Either way it is the name, and the name is
-  -- what the collision check and the path are built from.
+  -- c. The worktree: the name the checkout is made under. The question opens on
+  -- the branch's own directory name, and a blank answer means that name; a name
+  -- of its own is allowed and is still a name rather than a path. Which directory
+  -- that name becomes, and whether it is one this project already has, is decided
+  -- in start_work, once the tab is known not to exist yet.
   local worktree = args.worktree
   if worktree == nil then
     local text = answered("the worktree question", rex.ui.input{
@@ -1788,21 +1850,6 @@ function M.work_new(ctx, args)
       error(problem, 0)
     end
   end
-  -- The name, and the collision with a name this project already uses, are one
-  -- question: two branches that sanitize alike would be one directory, so the
-  -- second is refused now, while there is still nothing to undo.
-  local name, name_reason = M.worktree_name(
-    worktree ~= "" and worktree or branch, taken_names(project.checkouts, project.main))
-  if name == nil then
-    error(name_reason, 0)
-  end
-  local path = M.workspace_dir(project.main, name)
-  if path == nil then
-    error("could not decide where " .. name .. " would go: the main checkout is "
-      .. project.main .. ", which this flow cannot put a directory beside; start the"
-      .. " flow from a checkout whose main worktree has a directory of its own", 0)
-  end
-
   -- d. The base: one of the rows, the first of which is the one a bare Return
   -- takes. Every row names a ref, so the tab is given that ref; there is no
   -- "let the tool choose" answer left to travel as anything else.
@@ -1888,15 +1935,9 @@ function M.work_new(ctx, args)
     bead = bead,
     title = title,
     branch = branch,
-    -- The checkout the tab makes: which vcs mutates it, the name it is registered
-    -- under, and the directory it is made at. The mode is create, because the
-    -- branch question names a branch for new work -- a branch that already has a
-    -- checkout is found as its tab before any of this, and a branch that exists
-    -- without one is refused by the create in the pane, with git's own words.
-    vcs = project.vcs,
-    name = name,
-    path = path,
-    create = true,
+    -- The name the checkout is made under, or "" for the branch's own: start_work
+    -- turns it into a directory once it knows the tab is not already there.
+    worktree = worktree,
     base = base,
     base_remote = base_remote,
     agent = agent,
