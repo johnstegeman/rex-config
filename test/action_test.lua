@@ -470,8 +470,12 @@ do
 end
 
 do
+  -- A directory that is no repository at all refuses every read, not only the
+  -- toplevel probe: the listing is what would make it a wrapper.
   local stub = project_stub()
   stub.on_exec("rev-parse --show-toplevel",
+    { ok = false, code = 128, stdout = "", stderr = "fatal: not a git repository\n" })
+  stub.on_exec("worktree list --porcelain",
     { ok = false, code = 128, stdout = "", stderr = "fatal: not a git repository\n" })
   local ok, message = pcall(in_memory, M.work_new, ctx(), {})
   eq("a directory outside a repository fails", ok, false)

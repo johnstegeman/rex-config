@@ -34,6 +34,11 @@ fail() {
   if [ $# -gt 1 ]; then
     printf '  %s\n' "$2"
   fi
+  # Some assertions carry a remedy as a third line -- the pin to re-vendor from,
+  # say -- and a remedy that is dropped is a failure with no way forward.
+  if [ $# -gt 2 ]; then
+    printf '  %s\n' "$3"
+  fi
 }
 
 same() {  # same NAME GOT WANT
@@ -58,13 +63,17 @@ CHECKSUM=908bfb44ecb6a3d8bc5e3ebfc1057f67a4bc172c2eb44bd03672496ac0bd64bf
 FIXTURE=test/fixtures/vcs-shapes.json
 
 # A shape that quietly does not run is a contract nobody checks, so a machine
-# without the binaries fails here, naming what is missing, instead of skipping
-# the shapes it cannot build.
+# without the binaries fails here, naming what is missing, instead of skipping the
+# shapes it cannot build. They are looked for in the login shell's PATH because
+# that is where detection looks: a mise or Homebrew jj is there and not on the
+# PATH an action is handed, so asking this script's own PATH would fail a machine
+# the flow works on.
+shell=${SHELL:-/bin/sh}
 for program in git jj; do
   ran=$((ran + 1))
-  if ! command -v "$program" >/dev/null 2>&1; then
+  if ! "$shell" -lc "command -v $program" >/dev/null 2>&1; then
     fail "the shapes need $program" \
-      "$program is not on PATH; the shapes are real checkouts, so both git and jj are required"
+      "$program is not on the login shell's PATH ($shell); the shapes are real checkouts, so both git and jj are required"
     printf '%d of %d assertions failed\n' "$fails" "$ran"
     exit 1
   fi
@@ -346,6 +355,10 @@ check_shape() {
   same "$shape: vcs" "$(answer_field vcs)" "$expect_vcs"
   same "$shape: root" "$(answer_field root)" "$want_root"
   same "$shape: base" "$(answer_field base)" "$want_base"
+  # No fixture shape is a bare wrapper, so its base is a checkout itself and main is
+  # that same directory: worth asserting because a shape that quietly became bare
+  # would break it, and main is what the rest of the flow works in.
+  same "$shape: main" "$(answer_field main)" "$want_base"
 
   if [ -n "$notices_expected" ]; then
     same "$shape: notices" "$(answer_field notices)" "$notices_expected"
@@ -393,6 +406,7 @@ reset_shape() {
 
 shape=
 shapes=0
+wrappers=0
 reset_shape
 
 # One shape at a time: a temporary parent of its own -- never a shared one, since
@@ -485,10 +499,12 @@ build_wrapper() {  # build_wrapper DIR WORKTREE...
   done
 }
 
-# One wrapper case: probed from its feat-826 worktree, everything a wrapper
-# answers is asserted at once.
+# One wrapper case: probed from its feat-826 worktree, and then from the wrapper
+# root itself -- the directory the flow is started in, where the wrapper's .beads
+# lives, and the one git has no working tree for.
 check_wrapper() {  # check_wrapper NAME DIR
   local name=$1 wrapper=$2
+  wrappers=$((wrappers + 1))
   ran=$((ran + 1))
   probe_project "$wrapper/feat-826"
   if [ "$probe_status" -ne 0 ]; then
@@ -511,6 +527,29 @@ check_wrapper() {  # check_wrapper NAME DIR
   same "$name: no notice" "$(answer_field notices)" 0
   same "$name: a new worktree is a sibling of main" "$(answer_field workspace)" "$wrapper/feat-x"
   printf 'shape %s\n' "$name"
+
+  # The wrapper root itself: where the key is pressed and where the wrapper's .beads
+  # lives, and a bare repository -- so git has no working tree to name there. This is
+  # the directory the bare-root rule exists for.
+  ran=$((ran + 1))
+  probe_project "$wrapper"
+  if [ "$probe_status" -ne 0 ]; then
+    fail "$name (root): project_for answers" \
+      "lua exited $probe_status: $(sed -n 1p "$tmp/answer-err")"
+    return
+  fi
+  if [ -n "$(answer_field error)" ]; then
+    fail "$name (root): the wrapper root is a start point" "$(answer_field error)"
+    return
+  fi
+  same "$name (root): vcs" "$(answer_field vcs)" git
+  same "$name (root): the root is the wrapper" "$(answer_field root)" "$wrapper"
+  same "$name (root): the base is the wrapper" "$(answer_field base)" "$wrapper"
+  same "$name (root): main is the checkout beside it" "$(answer_field main)" "$wrapper/main"
+  same "$name (root): the project is named after the wrapper" \
+    "$(answer_field name)" "$(basename "$wrapper")"
+  same "$name (root): no notice" "$(answer_field notices)" 0
+  printf 'shape %s (root)\n' "$name"
 }
 
 wrapper=$tmp/wrapper-with-main
@@ -544,4 +583,4 @@ if [ "$fails" -ne 0 ]; then
   printf '%d of %d assertions failed\n' "$fails" "$ran"
   exit 1
 fi
-printf 'ok %d assertions over %d shapes\n' "$ran" "$shapes"
+printf 'ok %d assertions over %d fixture shapes and %d wrapper cases\n' "$ran" "$shapes" "$wrappers"

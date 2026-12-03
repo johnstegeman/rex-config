@@ -149,14 +149,19 @@ function M.vcs_state(jj, git)
     .. " workspace."
 end
 
--- The directory the repository's worktrees hang off. git prints the primary
--- checkout first whatever directory it is asked from, so the first record is
--- the base whenever it is not the directory that was probed: in the wrapper
--- layout a person is usually in a worktree, and the base is the wrapper beside
--- it. Asked from the primary itself -- the bare wrapper, or a colocated jj
--- wrapper with jj's own workspace at the root -- the answer is that directory:
--- the records under it are the checkouts it holds and not the base they hang
--- off, so a record at <root>/main does not make that the base.
+-- The directory the repository's worktrees hang off, given the listing and the
+-- checkout that was probed. git prints the primary checkout first whatever
+-- directory it is asked from, so the first record is the base whenever it is not
+-- the directory that was probed: in the wrapper layout a person is usually in a
+-- worktree, and the base is the wrapper beside it. Asked from the primary itself
+-- -- a bare wrapper, or a colocated jj wrapper with jj's own workspace at the
+-- root -- the answer is that directory: the records under it are the checkouts it
+-- holds and not the base they hang off, so a record at <root>/main does not make
+-- that the base.
+--
+-- `root` is the caller's, and nothing here resolves it: at a bare wrapper root
+-- git has no working tree to name, so project_for takes the root from the
+-- listing's own first record there instead of from the toplevel probe.
 function M.base_dir(worktrees, root)
   local first = type(worktrees) == "table" and worktrees[1] or nil
   local primary = type(first) == "table" and first.path or nil
@@ -897,59 +902,93 @@ function M.project_for(cwd)
   local git = run_in_shell("git --no-optional-locks rev-parse --show-toplevel", cwd)
     or { code = 127 }
 
+  -- A directory the probes cannot name is not yet a refusal: the wrapper itself is
+  -- one of the places this flow is started from, and it is a bare repository -- so
+  -- `git rev-parse --show-toplevel` has no working tree to name there and answers
+  -- as a directory that is no checkout at all. The listing below is asked about
+  -- the directory that was probed in that case, and only a first record marked
+  -- `bare` makes it a base: that record is what says the directory is the
+  -- repository the worktrees hang off, rather than a directory that merely holds a
+  -- bare repository nothing points at. No listing, or a listing that opens with
+  -- something else, and the refusal stands.
+  --
+  -- A probe that did not run or did not answer is a refusal by name and floor, not
+  -- a "no": nothing below resolves the directory on the other tool's behalf, or a
+  -- machine with no jj would read as a plain git wrapper.
+  local refused = probe_refusal("jj", jj, JJ_FLOOR) ~= nil
+    or probe_refusal("git", git, GIT_FLOOR) ~= nil
   local state, why = M.vcs_state(jj, git)
-  if state == nil then
+  if state == nil and refused then
     return nil, why
   end
+  local root = state ~= nil and state.root or cwd
+  local bare_root = state == nil
 
   local notices = {}
-  if state.vcs == "jj" and probe_root(git) == nil then
+  -- A git that did not run (127) or did not answer (124) never saw this checkout,
+  -- so converting a jj workspace on its behalf would be a change made on a guess:
+  -- the listing below is what says git cannot read the checkout, and its own error
+  -- is the one to surface.
+  local git_blind = probe_root(git) == nil and git.code ~= 127 and git.code ~= 124
+  if state ~= nil and state.vcs == "jj" and git_blind then
     -- A non-colocated jj checkout answers jj and nothing of git's, and the reads
     -- below are git's. The conversion is jj's own command -- git never mutates a
     -- jj checkout -- and it is idempotent, so a second detection runs it too and
     -- has nothing to report.
-    local converted, convert_reason = run_in_shell("jj git colocation enable", state.root)
+    local converted, convert_reason = run_in_shell("jj git colocation enable", root)
     if converted == nil or converted.code ~= 0 then
-      return nil, "could not turn " .. state.root .. " into a colocated jj checkout: "
+      return nil, "could not turn " .. root .. " into a colocated jj checkout: "
         .. first_line(converted and converted.stderr or convert_reason)
         .. ". Run jj git colocation enable there to see why."
     end
-    notices[#notices + 1] = "converted " .. state.root
-      .. " into a colocated jj checkout (jj git colocation enable), so git can read it"
+    notices[#notices + 1] = "Converted " .. root
+      .. " into a colocated jj checkout with jj git colocation enable, so git can read it."
   end
 
   -- The listing is a read, so it carries the flag and runs in a jj checkout as
   -- well: the base is its first record, which is the primary checkout from
   -- whatever directory git is asked in.
   local listing, listing_reason = run_in_shell(
-    "git --no-optional-locks worktree list --porcelain", state.root)
+    "git --no-optional-locks worktree list --porcelain", root)
   if listing == nil or listing.code ~= 0 then
-    return nil, "git could not list the worktrees of " .. state.root .. ": "
+    if bare_root then
+      return nil, why
+    end
+    return nil, "git could not list the worktrees of " .. root .. ": "
       .. first_line(listing and listing.stderr or listing_reason)
   end
   local worktrees = M.parse_worktrees(listing.stdout)
-  local base = M.base_dir(worktrees, state.root)
+  if bare_root then
+    local first = worktrees[1]
+    if first == nil or not first.bare then
+      return nil, why
+    end
+    -- The listing's own first record is the root here, because the probe that
+    -- would have named one refused: at a bare root the two are the same directory.
+    root = first.path
+  end
+  local base = M.base_dir(worktrees, root)
 
   -- Only the absolute form of the common directory names a project: the plain one
   -- prints ".git", which project_from_common_dir refuses rather than turn into
   -- empty strings.
   local common, common_reason = run_in_shell(
-    "git --no-optional-locks rev-parse --path-format=absolute --git-common-dir", state.root)
+    "git --no-optional-locks rev-parse --path-format=absolute --git-common-dir", root)
   if common == nil or common.code ~= 0 then
-    return nil, "git could not name the common directory of " .. state.root .. ": "
+    return nil, "git could not name the common directory of " .. root .. ": "
       .. first_line(common and common.stderr or common_reason)
   end
   local common_dir = (common.stdout or ""):gsub("%s+$", "")
   local named = M.project_from_common_dir(common_dir)
   if named == nil then
-    return nil, "could not resolve the project name of " .. state.root
+    return nil, "could not resolve the project name of " .. root
       .. " from the common directory git named (" .. common_dir
       .. "); run git rev-parse --path-format=absolute --git-common-dir there to see it"
   end
 
   return {
-    vcs = state.vcs,
-    root = state.root,
+    vcs = state ~= nil and state.vcs or "git",
+    root = root,
     base = base,
     main = M.main_dir(worktrees, base),
     name = named.name,

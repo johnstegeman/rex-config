@@ -197,13 +197,6 @@ local M = dofile(here .. "/../init.lua")
 local WRAPPER_LISTING = "worktree /x/pmm-iris\nbare\n\n"
   .. "worktree /x/pmm-iris/main\nHEAD abc\nbranch refs/heads/main\n"
 
--- What `git worktree list --porcelain` prints for the wrapper this flow is built
--- for: the bare repository at the wrapper root first, then the checkouts beside
--- it. This repository's own shape, and the one where the base and the probed
--- checkout are two different directories.
-local WRAPPER_LISTING = "worktree /x/pmm-iris\nbare\n\n"
-  .. "worktree /x/pmm-iris/main\nHEAD abc\nbranch refs/heads/main\n"
-
 -- The commands detection runs, exactly as the module spells them. Every driver
 -- in it goes through the login shell, where the user's tools are, so a reply is
 -- filed under the whole command line rather than under a program name -- and
@@ -463,7 +456,11 @@ eq("a non-colocated checkout reports one notice", project and #project.notices, 
 contains("the notice names the directory it converted", project and project.notices[1],
   "/x/pmm-iris/main")
 contains("the notice names the conversion", project and project.notices[1],
-  "jj git colocation enable")
+  "with jj git colocation enable")
+-- The notice is a line a person reads, so it is a sentence: it opens by saying
+-- what happened and ends like one, rather than trailing off as a clause.
+eq("the notice is a sentence", (project and project.notices[1] or ""):match("^Converted .*%.$") ~= nil,
+  true)
 eq("a converted checkout still answers its base", project and project.base, "/x/pmm-iris")
 eq("a converted checkout still answers main", project and project.main,
   "/x/pmm-iris/main")
@@ -487,10 +484,43 @@ contains("a failed conversion carries jj's own words", converted_message,
 contains("a failed conversion says what to run", converted_message,
   "jj git colocation enable")
 
--- Neither probe naming a root is not a project: the message says that, and where
--- the flow can be started instead.
+-- The wrapper root itself is a bare repository, so the toplevel probe has no
+-- working tree to name there. That directory is where the wrapper's .beads lives
+-- and where the key is pressed, so it is a start point: the listing is what says
+-- it is the wrapper, and its first record is both the root and the base.
 stub = project_stub{ toplevel = { ok = false, code = 128, stdout = "",
-  stderr = "fatal: not a git repository (or any of the parent directories): .git\n" } }
+  stderr = "fatal: this operation must be run in a work tree\n" } }
+project = M.project_for("/x/pmm-iris")
+eq("a bare wrapper root is a git project", project and project.vcs, "git")
+eq("a bare wrapper root is its own root", project and project.root, "/x/pmm-iris")
+eq("a bare wrapper root is its own base", project and project.base, "/x/pmm-iris")
+eq("a bare wrapper root keeps main beside it", project and project.main,
+  "/x/pmm-iris/main")
+eq("a bare wrapper root is named after the wrapper", project and project.name, "pmm-iris")
+eq("a bare wrapper root changes nothing", project and project.notices, {})
+eq("the wrapper root is listed from the directory that was probed",
+  call_with(stub, GIT_LISTING).cwd, "/x/pmm-iris")
+eq("the wrapper root is named from there too", call_with(stub, GIT_COMMON).cwd,
+  "/x/pmm-iris")
+
+-- A directory git cannot name whose listing opens with a working tree is not a
+-- wrapper: there is no bare root for the worktrees to hang off, so the refusal
+-- stands rather than being answered with a made-up one.
+stub = project_stub{ toplevel = { ok = false, code = 128, stdout = "",
+  stderr = "fatal: this operation must be run in a work tree\n" },
+  listing = { ok = true, code = 0,
+    stdout = "worktree /x/pmm-iris/main\nHEAD abc\nbranch refs/heads/main\n", stderr = "" } }
+contains("a listing that opens with a worktree is still a refusal",
+  select(2, M.project_for("/x/pmm-iris")), "neither a git worktree nor a jj workspace")
+
+-- Neither probe naming a root is not a project: the message says that, and where
+-- the flow can be started instead. A directory that is no repository at all
+-- refuses every read below, which is what keeps the bare-root answer above from
+-- turning into "any directory is a project".
+stub = project_stub{ toplevel = { ok = false, code = 128, stdout = "",
+  stderr = "fatal: not a git repository (or any of the parent directories): .git\n" },
+  listing = { ok = false, code = 128, stdout = "",
+    stderr = "fatal: not a git repository (or any of the parent directories): .git\n" } }
 local none, none_message = M.project_for("/tmp")
 eq("a directory in neither a worktree nor a workspace returns nil", none, nil)
 contains("a directory in neither is named as neither", none_message,
@@ -512,6 +542,19 @@ stub.exec_replies[GIT_TOPLEVEL] = { ok = false, code = 127, stdout = "",
 eq("a git that did not run is a refusal naming its floor",
   select(2, M.project_for("/x/pmm-iris/main")),
   "git did not run (exit 127); git 2.28 or newer is required")
+
+-- A jj workspace whose git did not run is not converted on that git's behalf: the
+-- conversion is a change, and a git that never saw the checkout said nothing
+-- about whether it needs one. The listing's own failure is what a person reads.
+stub = project_stub{ jj = { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" } }
+stub.exec_replies[GIT_TOPLEVEL] = { ok = false, code = 127, stdout = "",
+  stderr = "sh: git: command not found\n" }
+stub.exec_replies[GIT_LISTING] = { ok = false, code = 127, stdout = "",
+  stderr = "sh: git: command not found\n" }
+eq("a jj workspace with no git is not converted", times(stub, JJ_CONVERT), 0)
+eq("a jj workspace with no git fails on the listing",
+  select(2, M.project_for("/x/pmm-iris/main")),
+  "git could not list the worktrees of /x/pmm-iris/main: sh: git: command not found")
 
 -- A relative common directory names no project: the plain form of the command
 -- prints ".git", which project_from_common_dir refuses rather than turn into
