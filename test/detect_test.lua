@@ -68,6 +68,16 @@ eq("parse: a bare primary is flagged",
 eq("parse: a working tree is not bare",
   M.parse_worktrees("worktree /w/repo/main\nHEAD abc\n")[1].bare, false)
 
+-- The branch a checkout is on is half of the name it answers to: a worktree at
+-- ../feat-x on feat/x is a name and a directory, and a collision has to be able
+-- to say both. A detached record -- a jj workspace is one -- names none.
+local branchy = M.parse_worktrees("worktree /w/repo/feat-x\nHEAD abc\nbranch refs/heads/feat/x\n\n"
+  .. "worktree /w/repo/other\nHEAD def\ndetached\n")
+eq("parse: a record names the branch it is on", branchy[1].branch, "feat/x")
+eq("parse: a detached record names no branch", branchy[2].branch, nil)
+eq("parse: a bare record names no branch",
+  M.parse_worktrees("worktree /w/repo\nbare\n")[1].branch, nil)
+
 -- git prints LF wherever this flow runs, but a listing that went through an
 -- editor or a wrapper that rewrote line endings arrives with CRLF, and a path
 -- with a stray carriage return in it names no directory.

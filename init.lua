@@ -50,10 +50,15 @@ function M.project_from_common_dir(common_dir)
 end
 
 -- git's worktree listing, as `git worktree list --porcelain` prints it: records
--- are separated by a blank line, each record opens with `worktree <path>`, and a
--- record whose checkout is bare carries a line that is exactly `bare`. This is
--- the format rather than JSON because every git this flow supports prints it,
--- and it is a read the flow already knows how to run.
+-- are separated by a blank line, each record opens with `worktree <path>`, a
+-- record whose checkout is bare carries a line that is exactly `bare`, and a
+-- record whose branch is a local one carries `branch refs/heads/<name>`. This
+-- is the format rather than JSON because every git this flow supports prints
+-- it, and it is a read the flow already knows how to run.
+--
+-- `branch` is nil for a record that names no local branch -- a detached
+-- checkout, or a jj workspace, which git lists as detached -- because the
+-- directory is the only name such a checkout answers to.
 function M.parse_worktrees(text)
   local worktrees = {}
   local current
@@ -68,6 +73,11 @@ function M.parse_worktrees(text)
       current.bare = true
     elseif line == "" then
       current = nil
+    else
+      local branch = line:match("^branch refs/heads/(.+)$")
+      if branch ~= nil and current ~= nil then
+        current.branch = branch
+      end
     end
   end
   return worktrees
@@ -400,17 +410,17 @@ function M.random_branch_name(pick)
     .. BRANCH_NOUNS[pick(#BRANCH_NOUNS)]
 end
 
--- The directory name worktrunk derives from a branch -- the rule its
--- worktree-path template applies: a branch is not a path, so every separator
--- becomes a dash. It is what the worktree question opens on.
+-- The directory name a branch becomes: a branch is not a path, so every
+-- separator becomes a dash. It is what the worktree question opens on, and
+-- what the answers carry as the checkout's name.
 function M.sanitize_branch(branch)
   return (tostring(branch or ""):gsub("[/\\:]", "-"))
 end
 
--- Why this is not a worktree name, or nil when it is one. A name travels as
--- `--path ../<name>` from the main worktree, so it is a directory name and
--- nothing else: a separator would put the worktree where nobody named, and "."
--- or ".." would put it on top of an existing directory.
+-- Why this is not a worktree name, or nil when it is one. A worktree name is
+-- the last segment of the directory the checkout is made at, so it is a
+-- directory name and nothing else: a separator would put the checkout where
+-- nobody named, and "." or ".." would put it on top of an existing directory.
 function M.worktree_problem(name)
   if name:find("[/\\]") ~= nil then
     return "a worktree name is a name, not a path: " .. name
@@ -419,6 +429,37 @@ function M.worktree_problem(name)
     return "a worktree name cannot be " .. name
   end
   return nil
+end
+
+-- The directory name `branch` becomes, or nil and the message that refuses it.
+--
+-- `taken` is the names this project's checkouts already answer to -- each one's
+-- directory, and the branch that lives there. The comparison is between
+-- sanitized names, because that is what decides a directory: `feat/x` and
+-- `feat-x` are two branches and one directory, so the second of them would be
+-- created on top of the first or would find the first's checkout in its way.
+-- Refusing it here, before anything is created, is what keeps a collision from
+-- being discovered by a tool halfway through -- and the message names both
+-- names and the directory they share, because that is the only way to see it.
+function M.worktree_name(branch, taken)
+  local wanted = M.sanitize_branch(branch)
+  if wanted == "" then
+    return nil, "a branch name is what becomes the worktree's directory, and this one"
+      .. " is empty"
+  end
+  for _, used in ipairs(taken or {}) do
+    if M.sanitize_branch(used) == wanted then
+      local remedy = "so no worktree was made; give this branch a name of its own"
+      if tostring(used) == tostring(branch) then
+        return nil, tostring(branch) .. " is already the worktree directory " .. wanted
+          .. " beside the main checkout, " .. remedy
+      end
+      return nil, tostring(used) .. " and " .. tostring(branch)
+        .. " would both be the worktree directory " .. wanted .. " beside the main"
+        .. " checkout, " .. remedy
+    end
+  end
+  return wanted
 end
 
 -- Where this host keeps what it remembers between launches, from the two
@@ -486,8 +527,8 @@ M.options = {
   -- The base a new branch starts from when nobody answered for this tab. Unset
   -- -- nil rather than a value, so it reads as a default -- is auto-detect: the
   -- base question opens on the one this project's own default puts first. A
-  -- string is that question's opening answer. There is no "let the tool choose"
-  -- answer any more, so false reads as unset.
+  -- string is that question's opening answer, and anything else is auto-detect
+  -- too: there is no "let the tool choose" answer left to configure.
   base = nil,
   script = beside_module("new-work.sh"),
 }
@@ -793,8 +834,8 @@ leave_shell
 -- answered -- the configured template. An empty agent is the agent question's
 -- "(none)": the wrapper starts nothing and hands the pane to a login shell. An
 -- empty ref is "the base checkout's HEAD", an empty remote is "nothing to
--- fetch", and the mode is what the flow decided once it knew whether the name
--- was taken.
+-- fetch", and the mode is the caller's: the flow creates the branch it just
+-- named, and a caller that has a branch of its own attaches that one.
 --
 -- The prompt is not always there: a blank answer -- or a template that renders
 -- to nothing -- sends no prompt parameter at all, so the argv ends after the
@@ -922,10 +963,10 @@ end
 -- `bounds` -- the float's geometry -- now gets: there is no float to place.
 
 -- Rex runs an action with its own PATH -- /usr/bin:/bin:/usr/sbin:/sbin on this
--- Mac -- which knows nothing of mise or Homebrew installs, while the design puts
--- wt, jq and bd on the login shell's PATH. wt, bd and new-work.sh therefore run
--- in that shell, which is also where mise keeps the environment its shims need.
--- Every word handed to it is quoted; see quote() below.
+-- Mac -- which knows nothing of mise or Homebrew installs, while git, jj, jq,
+-- bd and new-work.sh are on the login shell's PATH. Every one of them therefore
+-- runs in that shell, which is also where mise keeps the environment its shims
+-- need. Every word handed to it is quoted; see quote() below.
 local function login_shell()
   local shell = os and os.getenv and os.getenv("SHELL")
   if type(shell) ~= "string" or shell == "" then
@@ -967,9 +1008,9 @@ local function quote(text)
 end
 
 -- new-work.sh, run the way the flow runs it: through the login shell, whose
--- PATH is what knows wt, bd and jq, with every word quoted so no branch, path or
--- id is ever parsed as shell text. WORDS are the verb and its arguments; the
--- script comes in front of them.
+-- PATH is what knows bd and jq, with every word quoted so no branch, path or id
+-- is ever parsed as shell text. WORDS are the verb and its arguments; the script
+-- comes in front of them.
 local function run_script(words, cwd)
   local parts = { quote(M.options.script) }
   for _, word in ipairs(words) do
@@ -1012,6 +1053,11 @@ end
 -- belongs to the call that made it: converting a non-colocated jj checkout in
 -- place, because every git read below needs a colocated one. A caller prints
 -- them; a detection that changed nothing returns none.
+--
+-- `checkouts` is the listing this call read, record by record, because that is
+-- the one answer to "which names does this project already use for a checkout":
+-- a new directory must not be one of them, and a second read would be the same
+-- read twice and another way to fail.
 function M.project_for(cwd)
   -- A probe that could not start at all is not a tool saying "not my checkout":
   -- it is read as exit 127, the code a shell gives a program it does not have, so
@@ -1119,6 +1165,11 @@ function M.project_for(cwd)
     main = M.main_dir(worktrees, base),
     name = named.name,
     notices = notices,
+    -- The listing this call already read, record by record: the flow's one
+    -- answer to "which names does this project already use for a checkout",
+    -- which is what a new directory must not be. Reading it a second time
+    -- would be the same read twice, and a second way for it to fail.
+    checkouts = worktrees,
   }
 end
 
@@ -1128,7 +1179,7 @@ end
 local NO_DATABASE = "no beads database"
 
 -- Whether the project has a beads database, asked from the main worktree: in
--- the worktrunk layout the root holds only .git, and main/.beads/redirect is
+-- the wrapper layout the root holds only .git, and main/.beads/redirect is
 -- what resolves the database.
 --
 -- Returns true, or false and the reason bd gave: nil when bd ran and reported no
@@ -1237,15 +1288,46 @@ local function branch_default(main, bead, issue_type)
   return (tostring(reply.stdout or ""):gsub("%s+$", ""))
 end
 
--- Whether git would accept this as a branch name, asked of git itself. The
--- reply is compared with the name that went in because check-ref-format
+-- The names this project's checkouts already answer to, which is what a new
+-- worktree's directory must not be. Every record beside the main checkout
+-- contributes its directory, and the branch that lives there when git named one
+-- -- so a collision can name both names rather than only the directory. A jj
+-- workspace is a detached record with no branch, and its directory is the name
+-- it answers to, because that is the name jj registered the workspace under.
+--
+-- Only the records beside the main checkout count: the new directory is that
+-- directory's sibling, so a checkout sharing its name somewhere else in the tree
+-- is no collision at all, and refusing it would be a refusal nobody could act on.
+local function taken_names(checkouts, main)
+  local parent = tostring(main or ""):match("^(.*)/[^/]+$")
+  local names = {}
+  for _, checkout in ipairs(checkouts or {}) do
+    local path = tostring(checkout.path or "")
+    local dir_parent, dir = path:match("^(.*)/([^/]+)$")
+    if parent ~= nil and dir ~= nil and dir_parent == parent then
+      if type(checkout.branch) == "string" and checkout.branch ~= "" then
+        names[#names + 1] = checkout.branch
+      end
+      names[#names + 1] = dir
+    end
+  end
+  return names
+end
+
+-- Whether git would accept this as a branch name, asked of git itself -- in a jj
+-- checkout too, because git's own rule is the validator both VCSs share. It is a
+-- read, so it carries --no-optional-locks like every other one: a colocated jj
+-- checkout's git must never take a lock just to answer a question.
+--
+-- The reply is compared with the name that went in because check-ref-format
 -- *expands* a name like @{-1} and prints what it resolved to: only an answer
 -- equal to the input says the input is a branch name.
 local function branch_problem(name, cwd)
   if name == "" then
     return "the branch name is empty"
   end
-  local reply, reason = run({ "git", "check-ref-format", "--branch", name }, cwd)
+  local reply, reason = run(
+    { "git", "--no-optional-locks", "check-ref-format", "--branch", name }, cwd)
   if reply == nil then
     return "could not check the branch name " .. name .. ": " .. tostring(reason)
   end
@@ -1256,23 +1338,6 @@ local function branch_problem(name, cwd)
     return "not a branch name: " .. name
   end
   return nil
-end
-
--- Whether this wt switch knows `--path`, which worktrunk calls experimental. A
--- wt from before it would ignore the flag and put the worktree wherever its
--- template says, so a worktree name is refused with a message rather than
--- quietly dropped.
-local function switch_takes_path(main)
-  local reply, reason = run_in_shell("wt switch --help", main)
-  if reply == nil then
-    return false, "could not ask wt switch whether it takes --path: " .. tostring(reason)
-  end
-  local help = tostring(reply.stdout or "") .. "\n" .. tostring(reply.stderr or "")
-  if help:find("%-%-path") == nil then
-    return false, "this wt switch has no --path, so a worktree name cannot be used; "
-      .. "worktrunk 0.82 or later has it"
-  end
-  return true
 end
 
 -- The state directory and file this host's environment names, which is where the
@@ -1490,8 +1555,8 @@ local function show_session(ctx, session_id, window_id)
 end
 
 -- The second half of the flow, where the questions have been answered: the
--- project's session, the tab named after the branch, the claim, and the switch
--- inside the tab. It runs in the project's root and its main worktree rather
+-- project's session, the tab named after the branch, the claim, and the create
+-- inside the tab. It runs in the project's root and its main checkout rather
 -- than anywhere the key was pressed, so the tab and every bd call are in the one
 -- directory the database is reachable from.
 local function start_work(ctx, project, answers)
@@ -1606,8 +1671,12 @@ end
 --   rex do work_new bead= branch=feat/x worktree= base=@ agent=pi prompt=
 --
 -- An empty string is an answer where it means something: bead = "" is no bead,
--- agent = "" starts none, worktree = "" lets worktrunk name the directory, and
+-- agent = "" starts none, worktree = "" is the branch's own directory name, and
 -- prompt = "" says nothing to the agent.
+--
+-- The answers that leave here carry the checkout's vcs, name and path as well as
+-- the six questions' own: the directory is decided here, before the tab exists,
+-- so the tab is given it rather than reading it back out of a tool's reply.
 function M.work_new(ctx, args)
   ctx = ctx or {}
   args = args or {}
@@ -1619,6 +1688,12 @@ function M.work_new(ctx, args)
   local project, reason = M.project_for(cwd)
   if project == nil then
     error(reason, 0)
+  end
+  -- A detection that had to change something says so, in this run's own voice
+  -- and once: the notice belongs to the call that made the change, and a person
+  -- who never saw it would have a converted checkout and no idea why.
+  for _, notice in ipairs(project.notices or {}) do
+    rex.log("info", notice)
   end
   local beads, beads_reason = M.has_beads(project.main)
   if not beads then
@@ -1689,14 +1764,16 @@ function M.work_new(ctx, args)
     error(branch_reason, 0)
   end
 
-  -- c. The worktree: a name, never a path. Blank is worktrunk's own
-  -- worktree-path template, which is what the tab did before this question
-  -- existed.
+  -- c. The worktree: the directory the checkout is made at, decided here and
+  -- before anything is created. The question opens on the branch's own directory
+  -- name, and a blank answer means that name; a name of its own is allowed and is
+  -- still a name rather than a path. Either way it is the name, and the name is
+  -- what the collision check and the path are built from.
   local worktree = args.worktree
   if worktree == nil then
     local text = answered("the worktree question", rex.ui.input{
       title = "Worktree name",
-      placeholder = "blank lets worktrunk name it",
+      placeholder = "blank means " .. M.sanitize_branch(branch),
       value = M.sanitize_branch(branch),
       confirm = "Use this worktree name",
     })
@@ -1710,10 +1787,20 @@ function M.work_new(ctx, args)
     if problem ~= nil then
       error(problem, 0)
     end
-    local supported, why = switch_takes_path(project.main)
-    if not supported then
-      error(why, 0)
-    end
+  end
+  -- The name, and the collision with a name this project already uses, are one
+  -- question: two branches that sanitize alike would be one directory, so the
+  -- second is refused now, while there is still nothing to undo.
+  local name, name_reason = M.worktree_name(
+    worktree ~= "" and worktree or branch, taken_names(project.checkouts, project.main))
+  if name == nil then
+    error(name_reason, 0)
+  end
+  local path = M.workspace_dir(project.main, name)
+  if path == nil then
+    error("could not decide where " .. name .. " would go: the main checkout is "
+      .. project.main .. ", which this flow cannot put a directory beside; start the"
+      .. " flow from a checkout whose main worktree has a directory of its own", 0)
   end
 
   -- d. The base: one of the rows, the first of which is the one a bare Return
@@ -1801,7 +1888,15 @@ function M.work_new(ctx, args)
     bead = bead,
     title = title,
     branch = branch,
-    worktree = worktree,
+    -- The checkout the tab makes: which vcs mutates it, the name it is registered
+    -- under, and the directory it is made at. The mode is create, because the
+    -- branch question names a branch for new work -- a branch that already has a
+    -- checkout is found as its tab before any of this, and a branch that exists
+    -- without one is refused by the create in the pane, with git's own words.
+    vcs = project.vcs,
+    name = name,
+    path = path,
+    create = true,
     base = base,
     base_remote = base_remote,
     agent = agent,
@@ -1870,14 +1965,13 @@ function M.setup(opts)
         bead = { type = "string" },
         title = { type = "string" },
         branch = { type = "string" },
-        -- A directory name, or the empty string to let worktrunk name it.
+        -- A directory name, or the empty string for the branch's own.
         worktree = { type = "string" },
         -- The base a new branch starts from: a string is the ref to create
-        -- from, false or the empty string names none (no base word at all, so
-        -- the base checkout's HEAD is what starts the work), and absent is a
-        -- question to ask. The remote is present only for a ref that lives on
-        -- one.
-        base = { type = { "string", "boolean" } },
+        -- from, the empty string names none (the base checkout's HEAD is what
+        -- starts the work), and absent is a question to ask. The remote is
+        -- present only for a ref that lives on one.
+        base = { type = "string" },
         base_remote = { type = "string" },
         -- An empty string is the "(none)" row: a worktree and a shell.
         agent = { type = "string" },
