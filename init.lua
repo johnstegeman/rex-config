@@ -577,10 +577,11 @@ if [ -e "$path" ]; then
 fi
 
 # Every step below mutates VCS state, and in a jj checkout that is jj's to do:
-# `git fetch` and `git worktree add` in one are the corruption this flow exists
-# to avoid. So the jj path below is jj's own commands and never git's, and a vcs
-# that is neither is refused by name before any of the steps runs, rather than
-# served by git's. The command a create failure names is the one this vcs has.
+# `git fetch` and `git worktree add` in a jj checkout are the corruption this
+# flow exists to avoid. So the jj path below is jj's own commands and never
+# git's, and a vcs that is neither is refused by name before any of the steps
+# runs, rather than served by git's. The command a create failure names is the
+# one this vcs has.
 case $vcs in
   git) create_step="git worktree add" ;;
   jj) create_step="jj workspace add" ;;
@@ -675,6 +676,19 @@ create_worktree() {
   esac
 }
 
+# Naming the branch in a jj workspace is a step of its own, because the workspace
+# is not enough: its working copy is a fresh empty commit on top of the ref, so
+# nothing in it carries the branch's name yet. `jj bookmark create <branch> -r @`
+# run inside it is what names that commit.
+#
+# It runs in a subshell, so this program stays in the tab's directory until the cd
+# below. A cd that fails exits 99, a number jj itself does not use, so the caller
+# can tell "there is no workspace to enter" from "jj said no" and name the right
+# one.
+name_branch() {
+  ( cd -- "$path" || exit 99; jj bookmark create "$branch" -r @ )
+}
+
 # A fetch that fails does not cost the work: one line says the ref is as it was,
 # and the create below runs from it anyway. A create with no ref of its own
 # starts from the base checkout's HEAD, so that is the name the line gives the
@@ -704,20 +718,27 @@ if [ "$created" -ne 0 ]; then
   leave_shell
 fi
 
-# A jj workspace's working copy is a fresh empty commit on top of the ref, so
-# nothing in it carries the branch's name yet: `jj bookmark create <branch> -r @`
-# run inside the new workspace is what names it, on that commit. Only a create
-# names one -- an attach was given a branch that already exists.
+# The branch is named after the workspace exists, and only in a create: an attach
+# was given a branch that already exists, so there is nothing to name. A failure
+# here is not a lost workspace -- it is there, at the path, with the ref in it --
+# so the line says so and names the one command that finishes the job.
 #
-# It runs in a subshell so this program stays in the tab's directory until the cd
-# below. A failure here is not a lost workspace: it is there, at the path, with
-# the ref in it, so the line says so and names the one command that finishes the
-# job.
+# That command is `jj bookmark set`, not a second `create`: the failure this
+# step really meets is a bookmark that already exists -- the branch was made
+# somewhere else -- where `create` exits the same way again while `set` moves it
+# to the new workspace's commit. A cd that could not enter the workspace says
+# that instead, and cannot promise the workspace is there, so its remedy asks
+# first.
 if [ "$vcs" = jj ] && [ "$mode" = create ]; then
-  ( cd -- "$path" && jj bookmark create "$branch" -r @ )
+  name_branch
   named=$?
+  if [ "$named" -eq 99 ]; then
+    printf 'rex-config: could not enter %s to name %s; if the workspace is there, run "jj bookmark set %s -r @" in it to finish the job; not starting %s\n' \
+      "$path" "$branch" "$branch" "$what" >&2
+    leave_shell
+  fi
   if [ "$named" -ne 0 ]; then
-    printf 'rex-config: could not name %s in the workspace at %s (jj bookmark create exited %s); the workspace exists, so run "jj bookmark create %s -r @" there to finish the job; not starting %s\n' \
+    printf 'rex-config: could not name %s in the workspace at %s (jj bookmark create exited %s); the workspace exists, so run "jj bookmark set %s -r @" there to finish the job; not starting %s\n' \
       "$branch" "$path" "$named" "$branch" "$what" >&2
     leave_shell
   fi

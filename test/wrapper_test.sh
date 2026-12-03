@@ -180,6 +180,16 @@ if [ -n "$fail" ] && [ "$fail" != 0 ]; then
   printf 'jj err: %s\n' "$*" >&2
   exit 1
 fi
+# VANISH stands in for a workspace that goes away between the create and the
+# bookmark: the real `workspace add` runs, and then the directory it made is
+# removed, so the wrapper's `cd` into it is the step that fails. Nothing else in
+# this file can make a path disappear out from under a run.
+if [ "${VANISH:-0}" != 0 ] && [ "${1:-}" = workspace ] && [ "$second" = add ]; then
+  "$JJ_REAL" "$@"
+  status=$?
+  if [ -n "${6:-}" ]; then rm -rf -- "$6"; fi
+  exit "$status"
+fi
 exec "$JJ_REAL" "$@"
 EOF
 cat >"$jjbin/git" <<'EOF'
@@ -206,11 +216,12 @@ fi
 # start dir the git cases use. WRAPPER_PATH narrows the PATH for the run (the jj
 # cases point it at the recording jj), RUN_SHELL picks the sh, TEST_SHELL
 # replaces the stand-in shell, GIT_EXIT and GIT_FAIL make the stand-in git fail,
-# FETCH_FAIL, ADD_FAIL and BOOKMARK_FAIL make the stand-in jj fail one step, and
-# STDIN_FROM is what the pane's stdin is (a file of commands, for a fallback sh
-# that is not a stub). The stand-ins' records are cleared first, so an assertion
-# that something never ran reads that run alone. Sets $status and leaves stdout in
-# $tmp/out, stderr in $tmp/err.
+# FETCH_FAIL, ADD_FAIL, BOOKMARK_FAIL and VANISH make the stand-in jj fail one
+# step, or make the workspace it just made disappear, and STDIN_FROM is what the
+# pane's stdin is (a file of commands, for a fallback sh that is not a stub).
+# The stand-ins' records are cleared first, so an assertion that something never
+# ran reads that run alone. Sets $status and leaves stdout in $tmp/out, stderr in
+# $tmp/err.
 run_wrapper() {
   local branch=$1 vcs=$2 name=$3 ref=$4 remote=$5 dir=$6 mode=$7
   shift 7
@@ -223,8 +234,9 @@ run_wrapper() {
     GIT_EXIT=${GIT_EXIT:-0} GIT_FAIL=${GIT_FAIL:-}
     GIT_REAL=$git_real JJ_WORDS=$tmp/jj-words JJ_REAL=$jj_real
     FETCH_FAIL=${FETCH_FAIL:-} ADD_FAIL=${ADD_FAIL:-} BOOKMARK_FAIL=${BOOKMARK_FAIL:-}
+    VANISH=${VANISH:-0}
     export PATH SHELL GIT_WORDS GIT_ENV GIT_EXIT GIT_FAIL GIT_REAL
-    export JJ_WORDS JJ_REAL FETCH_FAIL ADD_FAIL BOOKMARK_FAIL
+    export JJ_WORDS JJ_REAL FETCH_FAIL ADD_FAIL BOOKMARK_FAIL VANISH
     "${RUN_SHELL:-$sh_bin}" -c "$script" sh \
       "$branch" "$vcs" "$name" "$ref" "$remote" "$dir" "$mode" "$@"
   ) >"$tmp/out" 2>"$tmp/err" <"${STDIN_FROM:-/dev/null}"
@@ -936,6 +948,27 @@ if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 0 ]; then
   fail "a jj create says nothing of its own" "stderr: $(cat "$tmp/err")"
 fi
 
+# No ref: an empty parameter is the base checkout's HEAD, so the create is sent
+# no -r word at all -- not an empty one, which would ask jj for a revision nobody
+# named -- and the bookmark still names the workspace's own commit.
+dest=$tmp/jj-noref-wt
+jj_fixture "$tmp/jj-noref"
+
+ran=$((ran + 1))
+RUN_DIR=$tmp/jj-noref WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 "" "" "$dest" create agent "/brainstorming"
+printf 'workspace\nadd\n--colocate\n--name\nfeat-x1\n%s\nbookmark\ncreate\nfeat/x1\n-r\n@\n' \
+  "$dest" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/jj-words"; then
+  fail "a jj create with no ref sends no -r word, and still names the branch"
+fi
+
+ran=$((ran + 1))
+if ! grep -qx "agent pwd: $dest" "$tmp/out"; then
+  fail "a jj create with no ref still starts the agent in the new workspace" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
 # A fetch that fails in a jj checkout is the same bargain as git's: one line says
 # the ref is as it was, and the workspace and its bookmark are made anyway.
 dest=$tmp/jj-fetch-failed-wt
@@ -1019,6 +1052,12 @@ fi
 # The workspace was made and only the bookmark is missing, so the one line has to
 # name the workspace that now exists and the command that finishes the job: what
 # is left to do is one command, and the person reading it can run it.
+#
+# That command is `jj bookmark set`, not a second `create`: the failure this step
+# really meets is a bookmark that already exists -- the branch was made somewhere
+# else -- and there `jj bookmark create` exits 1 again with "Bookmark already
+# exists", while `set` moves it to the new workspace's commit. A reader who runs
+# the line's command finishes the job instead of meeting the same error twice.
 dest=$tmp/jj-bookmark-failed-wt
 jj_fixture "$tmp/jj-bookmark-failed"
 
@@ -1041,7 +1080,7 @@ if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
 fi
 
 ran=$((ran + 1))
-unfinished="rex-config: could not name feat/x1 in the workspace at $dest (jj bookmark create exited 1); the workspace exists, so run \"jj bookmark create feat/x1 -r @\" there to finish the job; not starting agent"
+unfinished="rex-config: could not name feat/x1 in the workspace at $dest (jj bookmark create exited 1); the workspace exists, so run \"jj bookmark set feat/x1 -r @\" there to finish the job; not starting agent"
 if ! grep -qxF "$unfinished" "$tmp/err"; then
   fail "a failed jj bookmark names the workspace that exists and the command that finishes the job" \
     "stderr: $(cat "$tmp/err")"
@@ -1050,6 +1089,67 @@ fi
 ran=$((ran + 1))
 if [ ! -d "$dest" ]; then
   fail "a failed jj bookmark leaves the workspace the line names" "$dest is not there"
+fi
+
+# The workspace going away between the create and the bookmark: the one thing the
+# bookmark step's own `cd` can still fail on, and not the same failure as jj
+# saying no. The line names the path it could not enter rather than blaming jj,
+# and its remedy cannot promise the workspace is there.
+dest=$tmp/jj-vanished-wt
+jj_fixture "$tmp/jj-vanished"
+
+ran=$((ran + 1))
+VANISH=1 RUN_DIR=$tmp/jj-vanished WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $tmp/jj-vanished" "$tmp/out"; then
+  fail "a workspace that is gone before the bookmark still leaves a shell" \
+    "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out"; then
+  fail "a workspace that is gone before the bookmark never starts the agent" \
+    "output: $(cat "$tmp/out")"
+fi
+
+ran=$((ran + 1))
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a workspace that is gone before the bookmark says exactly one rex-config line" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+gone="rex-config: could not enter $dest to name feat/x1; if the workspace is there, run \"jj bookmark set feat/x1 -r @\" in it to finish the job; not starting agent"
+if ! grep -qxF "$gone" "$tmp/err"; then
+  fail "a workspace that is gone before the bookmark names the path, not jj" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+# The same failure with no stand-in at all: the branch is already a bookmark, so
+# real jj refuses `bookmark create` with "Bookmark already exists" and the line
+# above is what a person sees. Then the command that line names is run here, so
+# the remedy is not just plausibly right: `jj bookmark set` names the workspace's
+# own commit, which `jj bookmark create` could not do a second time.
+dest=$tmp/jj-bookmark-taken-wt
+jj_fixture "$tmp/jj-bookmark-taken"
+( cd -- "$tmp/jj-bookmark-taken" && "$jj_real" bookmark create feat/x1 -r main ) >/dev/null 2>&1
+
+ran=$((ran + 1))
+RUN_DIR=$tmp/jj-bookmark-taken WRAPPER_PATH=$jjbin:$bin:$PATH run_wrapper \
+  feat/x1 jj feat-x1 main "" "$dest" create agent "/brainstorming"
+taken="rex-config: could not name feat/x1 in the workspace at $dest (jj bookmark create exited 1); the workspace exists, so run \"jj bookmark set feat/x1 -r @\" there to finish the job; not starting agent"
+if grep -q "agent pwd" "$tmp/out" || ! grep -qxF "$taken" "$tmp/err"; then
+  fail "a branch that is already a bookmark says what to run, and starts no agent" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+( cd -- "$dest" && "$jj_real" bookmark set feat/x1 -r @ ) >/dev/null 2>&1
+named=$( cd -- "$dest" && "$jj_real" log --no-graph -r feat/x1 -T 'commit_id' 2>/dev/null )
+at=$( cd -- "$dest" && "$jj_real" log --no-graph -r @ -T 'commit_id' 2>/dev/null )
+if [ -z "$named" ] || [ "$named" != "$at" ]; then
+  fail "the command the line names really finishes the job" \
+    "feat/x1 is at ${named:-nothing}, the workspace's @ is at ${at:-nothing}"
 fi
 
 # An attach: the branch already exists, so the workspace starts from it and no
