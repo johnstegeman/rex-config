@@ -1105,6 +1105,11 @@ do
   eq("an attach keeps the directory the name decides", command[10],
     M.workspace_dir(MAIN, BRANCH))
   eq("an attach is the same tab otherwise", command[5], BRANCH)
+  -- The base's remote does not ride along on an attach: git's attach names the
+  -- branch itself and ignores the ref word, so a fetch there would freshen
+  -- something the tab never uses, and its failure line would say the branch
+  -- starts from origin/main when it starts from itself.
+  eq("an attach asks for no fetch", command[9], "")
 
   -- The probe is a read of git's, in the login shell, from the main checkout: a
   -- colocated jj checkout's git must never take a lock to answer it.
@@ -1122,9 +1127,12 @@ do
     { ok = false, code = 1, stdout = "", stderr = "" })
   script(stub, answers())
   local ok = pcall(in_memory, M.work_new, ctx(), {})
+  local command = request_of(stub, "session.new_window").layout.block.options.command
   eq("a branch nobody has still starts the work", ok, true)
-  eq("a branch nobody has is created",
-    request_of(stub, "session.new_window").layout.block.options.command[11], "create")
+  eq("a branch nobody has is created", command[11], "create")
+  -- ... and a create is the mode that does start from the base, so its remote
+  -- travels: the guard above must not have emptied every tab's fetch.
+  eq("a create still carries the base's remote", command[9], "origin")
 end
 
 -- A probe that cannot run is neither a yes nor a no. A shell with no git on it

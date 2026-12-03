@@ -1761,11 +1761,16 @@ local function start_work(ctx, project, answers)
   -- branch itself in a jj project, because there the ref is what the new
   -- workspace's working copy sits on and the bookmark step a create does is
   -- exactly the step an attach skips; git's attach names the branch on its own
-  -- (`git worktree add <path> <branch>`), so its ref and remote travel as the
-  -- base question answered them.
+  -- (`git worktree add <path> <branch>`), so git ignores the ref word -- and it
+  -- gets no remote either, because a fetch there would freshen a ref the tab
+  -- never uses and could print "starts from origin/main as it is" over a tab
+  -- that starts from itself.
   local ref, ref_remote = answers.base, answers.base_remote
-  if taken and project.vcs == "jj" then
-    ref, ref_remote = branch, nil
+  if taken then
+    ref_remote = nil
+    if project.vcs == "jj" then
+      ref = branch
+    end
   end
 
   -- The project's session, made now if it had none. This is after the guard and
