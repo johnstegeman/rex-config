@@ -264,8 +264,9 @@ function M.bead_rows(text)
   return rows
 end
 
--- `new-work.sh bases` rows as records: the ref -- empty for worktrunk's own
--- default -- and the remote that ref lives on, empty when it is local.
+-- `new-work.sh bases` rows as records: the ref a new branch can start from,
+-- and the remote that ref lives on, empty when it is local. new-work.sh prints
+-- no row without a ref, so every record here names one.
 function M.base_rows(text)
   local rows = {}
   for _, fields in ipairs(M.parse_rows(text)) do
@@ -279,7 +280,6 @@ end
 -- hold. (This is the trick rex-projects uses for its "new worktree" rows.)
 M.NO_BEAD = "\0none"
 M.NO_AGENT = "\0none"
-M.WT_DEFAULT = "\0default"
 
 -- The icon a bead's row carries, by issue type: names rex.ui.pick knows.
 local BEAD_ICON = {
@@ -326,18 +326,19 @@ function M.bead_question_title(project, rows)
 end
 
 -- The base question's items, in new-work.sh's order: the first row is the
--- answer the question opens on. An empty ref is worktrunk choosing the base
--- itself, which is a real answer and not a missing one.
+-- answer the question opens on. A row without a ref names nothing to start
+-- from, so it is left out rather than offered as an answer.
 function M.base_items(rows)
   local items = {}
   for _, row in ipairs(rows or {}) do
-    local default = row.ref == ""
-    items[#items + 1] = {
-      id = default and M.WT_DEFAULT or row.ref,
-      title = default and "worktrunk's default" or row.ref,
-      subtitle = row.remote ~= "" and ("on " .. row.remote) or "",
-      icon = default and "gear" or "branch",
-    }
+    if row.ref ~= "" then
+      items[#items + 1] = {
+        id = row.ref,
+        title = row.ref,
+        subtitle = row.remote ~= "" and ("on " .. row.remote) or "",
+        icon = "branch",
+      }
+    end
   end
   return items
 end
@@ -484,9 +485,9 @@ M.options = {
   no_bead_prompt = "",
   -- The base a new branch starts from when nobody answered for this tab. Unset
   -- -- nil rather than a value, so it reads as a default -- is auto-detect: the
-  -- base question opens on the remote's own default branch. A string is that
-  -- question's first entry, and false is "let worktrunk choose" -- no --base
-  -- word at all.
+  -- base question opens on the one this project's own default puts first. A
+  -- string is that question's opening answer. There is no "let the tool choose"
+  -- answer any more, so false reads as unset.
   base = nil,
   script = beside_module("new-work.sh"),
 }
@@ -1198,12 +1199,14 @@ local function ready_beads(main)
 end
 
 -- The base question's rows, in the order new-work.sh prints them: the opening
--- answer first, then the short cycle around it.
-local function base_choices(main)
-  local words = { "bases", "--main", main }
-  if M.options.base == false then
-    words[#words + 1] = "--no-base"
-  elseif type(M.options.base) == "string" then
+-- answer first, then the rest. The project's vcs decides where they come from
+-- -- a git project's refs, or a jj project's bookmarks -- so it travels with
+-- the lookup rather than being guessed there.
+local function base_choices(main, vcs)
+  local words = { "bases", "--main", main, "--vcs", vcs }
+  -- A configured base names the answer the question opens on. There is no "let
+  -- the tool choose" answer any more, so nothing here is a false.
+  if type(M.options.base) == "string" then
     words[#words + 1] = "--base"
     words[#words + 1] = M.options.base
   end
@@ -1660,7 +1663,7 @@ function M.work_new(ctx, args)
   -- The bases are read before the branch is asked for, so that question can say
   -- what the new branch will start from; which of them is the answer is settled
   -- at (d).
-  local bases, bases_reason = base_choices(project.main)
+  local bases, bases_reason = base_choices(project.main, project.vcs)
   if bases == nil then
     error(bases_reason, 0)
   end
@@ -1672,7 +1675,7 @@ function M.work_new(ctx, args)
     local opening = bases[1] and bases[1].ref or ""
     local text = answered("the branch question", rex.ui.input{
       title = "Branch for the new worktree",
-      placeholder = opening ~= "" and ("starts from " .. opening) or "starts from worktrunk's default",
+      placeholder = opening ~= "" and ("starts from " .. opening) or "starts from no base",
       value = branch_default(project.main, bead, issue_type),
       confirm = "Create branch",
     })
@@ -1714,8 +1717,8 @@ function M.work_new(ctx, args)
   end
 
   -- d. The base: one of the rows, the first of which is the one a bare Return
-  -- takes. An empty ref is worktrunk's own choice, and travels as false so the
-  -- configured base cannot speak in its place.
+  -- takes. Every row names a ref, so the tab is given that ref; there is no
+  -- "let the tool choose" answer left to travel as anything else.
   local base, base_remote = args.base, args.base_remote
   if base == nil then
     local choice = answered("the base question", rex.ui.pick{
@@ -1729,12 +1732,12 @@ function M.work_new(ctx, args)
     end
     local row = bases[1] or { ref = "", remote = "" }
     for _, candidate in ipairs(bases) do
-      if (candidate.ref ~= "" and candidate.ref or M.WT_DEFAULT) == choice then
+      if candidate.ref == choice then
         row = candidate
         break
       end
     end
-    base = row.ref ~= "" and row.ref or false
+    base = row.ref
     base_remote = row.remote ~= "" and row.remote or nil
   end
 
@@ -1869,10 +1872,11 @@ function M.setup(opts)
         branch = { type = "string" },
         -- A directory name, or the empty string to let worktrunk name it.
         worktree = { type = "string" },
-        -- The base is three-valued here too: a string is the ref to create
-        -- from, false is worktrunk's own default (no --base word at all), and
-        -- absent is a question to ask. The remote is present only for a
-        -- remote-tracking ref.
+        -- The base a new branch starts from: a string is the ref to create
+        -- from, false or the empty string names none (no base word at all, so
+        -- the base checkout's HEAD is what starts the work), and absent is a
+        -- question to ask. The remote is present only for a ref that lives on
+        -- one.
         base = { type = { "string", "boolean" } },
         base_remote = { type = "string" },
         -- An empty string is the "(none)" row: a worktree and a shell.

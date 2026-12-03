@@ -23,22 +23,23 @@ commands:
       print one bead's full text
   branch-default --type TYPE --id ID
       print the branch name to offer for a bead, e.g. bug/pmm-iris-a4l
-  bases --main DIR [--base-refs FILE] [--base REF | --no-base]
+  bases --main DIR --vcs git|jj [--base-refs FILE] [--base REF]
       print the bases the base question offers, one "ref<TAB>remote" row each,
-      the opening answer first; an empty ref means no --base at all, which leaves
-      it to worktrunk
+      the opening answer first: a git project's rows are its refs, a jj
+      project's are its bookmarks
 
 --bd-json and --base-refs read saved tool output instead of asking the tools,
 which is how the tests and dry runs work: --bd-json stands in for bd and
---base-refs for the one for-each-ref bases reads, so a run given both never
-touches --main at all.
+--base-refs for the one bases reads -- for-each-ref records in a git project,
+`jj bookmark list -T 'json(self)'` output in a jj one -- so a run given both
+never touches --main at all.
 
 The base question opens on the one --base names, or the one this clone would be
-created from (origin/HEAD's target, then origin/main, origin/master, main,
-master), or none at all with --no-base -- which reads "wt default", because it
-is a real answer rather than a missing one. The base travels to the tab with the
-remote it lives on so the tab can fetch that one; a base on no remote carries no
-remote, and nothing is fetched for it.
+created from: in a git project origin/HEAD's target, then origin/main,
+origin/master, main and master; in a jj project the branch the clone follows
+(main, then master), then its bookmarks in jj's order. The base travels to the
+tab with the remote it lives on so the tab can fetch that one; a base on no
+remote carries no remote, and nothing is fetched for it.
 EOF
 }
 
@@ -168,53 +169,134 @@ cmd_branch_default() {
 
   # Only the last dash-separated segment is kept, and an id that ends in a dash,
   # or is nothing but dashes, leaves no segment at all: "feat/" is not a ref, so
-  # it is refused here rather than handed to worktrunk.
+  # it is refused here rather than handed to the VCS.
   short=${id##*-}
   [ -n "$short" ] || usage_error "branch-default: --id $id leaves no name to use"
 
   printf '%s/%s\n' "$prefix" "$short"
 }
 
-# The ref records `git for-each-ref` prints for refs/remotes and refs/heads, one
-# per line: the fixture when one is given (tests and dry runs), else the lookup.
-# A NUL cannot live in a shell variable, so it becomes the tab separating a
-# record's two fields -- no refname and no symref target can contain one.
+# `jj bookmark list --all-remotes -T 'json(self)'` as the ref records
+# base_chain reads: a local bookmark is refs/heads/<name> and a bookmark on a
+# remote is refs/remotes/<remote>/<name>, which is the name each already has in
+# the git store behind jj. jj prints one JSON object per bookmark and puts
+# nothing between them -- it concatenates its template output -- so the objects
+# are found by their shape here, and a line break is not what separates them.
+#
+# The remote jj calls "git" is the repository behind a colocated checkout.
+# Nothing can be fetched from it (jj itself refuses), so a bookmark that is only
+# on it is a local bookmark and carries no remote.
+jj_base_records() {
+  awk '
+    # One string field of one JSON object, empty when the object has no such
+    # field -- a local bookmark has no remote.
+    function field(obj, key,   re, start) {
+      re = "\"" key "\":\"([^\"\\\\]|\\\\.)*\""
+      if (!match(obj, re)) return ""
+      start = RSTART + length(key) + 4
+      return unescape(substr(obj, start, RLENGTH - length(key) - 5))
+    }
+    # A ref name cannot hold a backslash, so a name is the one JSON string
+    # whose only escape is an escaped quote.
+    function unescape(s) {
+      gsub(/\\"/, "\"", s)
+      return s
+    }
+    {
+      rest = $0
+      while (match(rest, /\{[^{}]*\}/)) {
+        obj = substr(rest, RSTART, RLENGTH)
+        rest = substr(rest, RSTART + RLENGTH)
+        name = field(obj, "name")
+        if (name == "") continue
+        remote = field(obj, "remote")
+        if (remote == "" || remote == "git")
+          printf "refs/heads/%s\t\n", name
+        else
+          printf "refs/remotes/%s/%s\t\n", remote, name
+      }
+    }
+  '
+}
+
+# The ref records base_chain reads, one per line: the fixture when one is
+# given (tests and dry runs), else the lookup itself. In a git project they are
+# what `git for-each-ref` prints -- the refname, a NUL, then that ref's symref
+# target, empty for everything but origin/HEAD -- and a NUL cannot live in a
+# shell variable, so it becomes the tab that separates a record's two fields:
+# no refname and no symref target can contain one. In a jj project they are
+# `jj bookmark list --all-remotes -T 'json(self)'` passed through
+# jj_base_records, and that output is what a --base-refs fixture holds.
 base_ref_records() {
-  local main=$1 fixture=$2
+  local main=$1 fixture=$2 vcs=$3
   if [ -n "$fixture" ]; then
     # A fixture that cannot be opened is refused here rather than left to the
     # redirect: the shell's own "line 409: ... No such file or directory" names
     # a line of this script instead of the file, and it arrives beside the
     # message below rather than instead of it.
     [ -r "$fixture" ] || return 1
-    tr '\0' '\t' <"$fixture"
+    case $vcs in
+      jj) jj_base_records <"$fixture" ;;
+      *) tr '\0' '\t' <"$fixture" ;;
+    esac
+  elif [ "$vcs" = jj ]; then
+    ( cd "$main" && jj bookmark list --all-remotes -T 'json(self)' ) | jj_base_records
   else
-    ( cd "$main" && git for-each-ref --format='%(refname)%00%(symref)' \
-        refs/remotes refs/heads ) | tr '\0' '\t'
+    ( cd "$main" && git --no-optional-locks for-each-ref \
+        --format='%(refname)%00%(symref)' refs/remotes refs/heads ) | tr '\0' '\t'
   fi
 }
 
-# The base cycle for --main: one "ref<TAB>remote" row each, the answer the
-# screen opens on first. One for-each-ref call settles every "does this ref
-# exist" question, and it is answered by whole refnames, so refs/heads/main/topic
-# cannot stand in for refs/heads/main. remote is the remote a ref lives on and
-# is empty for everything else, and it is the ref record that says so rather
-# than a slash in the name: feat/x is a local branch and nothing to fetch.
+# The base rows for --main: one "ref<TAB>remote" row each, the answer the
+# screen opens on first. One lookup settles every "does this ref exist"
+# question, and it is answered by whole names, so refs/heads/main/topic cannot
+# stand in for refs/heads/main. remote is the remote a ref lives on and is
+# empty for everything else, and it is the ref record that says so rather than
+# a slash in the name: feat/x is a local branch and nothing to fetch.
+#
+# A git project's cycle is short -- the branch this clone says it is a clone
+# of, then @, then main and master -- because a clone holds far more refs than
+# a question should offer. A jj project's rows are its bookmarks, each under the
+# name jj takes (no remote prefix), because bookmarks are the whole vocabulary
+# jj offers and every one is a name a new branch can start from.
 #
 # LABEL is the command a failure is reported under, so a person reading the one
 # line they get back knows which verb they ran.
 base_chain() {
-  local main=$1 fixture=$2 base=$3 no_base=$4 label=${5:-bases}
+  local main=$1 fixture=$2 base=$3 vcs=$4 label=${5:-bases}
   local records
 
-  if ! records=$(base_ref_records "$main" "$fixture"); then
+  if ! records=$(base_ref_records "$main" "$fixture" "$vcs"); then
     die "$label: could not read the refs of ${fixture:-$main}"
   fi
 
-  printf '%s\n' "$records" | awk -F'\t' -v base="$base" -v no_base="$no_base" '
+  printf '%s\n' "$records" | awk -F'\t' -v base="$base" -v vcs="$vcs" '
     {
       # An empty line is what an empty record list prints, not a ref.
       if ($1 == "") next
+      if (vcs == "jj") {
+        # A bookmark and the same bookmark on a remote are one answer, so both
+        # are keyed on the name; the remote only says where that base also
+        # lives. jj prints a bookmark before its remote copies, so this order is
+        # the order jj listed them in.
+        if ($1 ~ /^refs\/remotes\//) {
+          short = $1
+          sub(/^refs\/remotes\//, "", short)
+          slash = index(short, "/")
+          if (slash < 2) next
+          bare = substr(short, slash + 1)
+          if (!(bare in jj_remote)) jj_remote[bare] = substr(short, 1, slash - 1)
+        } else {
+          bare = $1
+          sub(/^refs\/heads\//, "", bare)
+        }
+        if (bare == "") next
+        if (!(bare in jj_seen)) {
+          jj_seen[bare] = 1
+          jj_order[++jj_n] = bare
+        }
+        next
+      }
       refs[$1] = 1
       symref[$1] = $2
       if ($1 ~ /^refs\/remotes\//) {
@@ -226,14 +308,41 @@ base_chain() {
     }
 
     END {
-      # The answer the screen opens on. --no-base is the worktrunk default and
-      # --base names it outright, so neither asks the refs for one; otherwise
-      # origin/HEAD -- the branch this clone says it is a clone of -- is asked
-      # before any fixed name. Exact refname equality throughout, so a branch
-      # named main/something is not main.
-      if (no_base == "1") {
-        open = ""
-      } else if (base != "") {
+      if (vcs == "jj") {
+        # The answer the screen opens on. --base names it outright; otherwise
+        # it is the branch this clone follows, which jj records no origin/HEAD
+        # for, so its name is main and then master. A checkout with no bookmark
+        # at all still has a commit to start from.
+        if (base != "") {
+          open = base
+          sub(/^refs\/heads\//, "", open)
+          if (open ~ /^refs\/remotes\//) {
+            sub(/^refs\/remotes\//, "", open)
+            cut = index(open, "/")
+            if (cut > 1) open = substr(open, cut + 1)
+          }
+        } else if ("main" in jj_seen) {
+          open = "main"
+        } else if ("master" in jj_seen) {
+          open = "master"
+        } else if (jj_n > 0) {
+          open = jj_order[1]
+        } else {
+          open = "@"
+        }
+        printf "%s\t%s\n", open, ((open in jj_remote) ? jj_remote[open] : "")
+        for (i = 1; i <= jj_n; i++) {
+          if (jj_order[i] == open) continue
+          printf "%s\t%s\n", jj_order[i], ((jj_order[i] in jj_remote) ? jj_remote[jj_order[i]] : "")
+        }
+        exit
+      }
+
+      # The answer the screen opens on. --base names it outright, so that asks
+      # the refs for nothing; otherwise origin/HEAD -- the branch this clone
+      # says it is a clone of -- is asked before any fixed name. Exact refname
+      # equality throughout, so a branch named main/something is not main.
+      if (base != "") {
         # --base can be given as the refname it really is, and every row here
         # speaks the short name. One left whole would match no ref record, so a
         # base on a remote would read as local and the tab would skip the
@@ -286,13 +395,13 @@ base_chain() {
   '
 }
 
-# `new-work.sh bases --main DIR [--base-refs FILE] [--base REF | --no-base]`
+# `new-work.sh bases --main DIR --vcs git|jj [--base-refs FILE] [--base REF]`
 #
-# The bases the branch question cycles through, the one it opens on first, as
-# "ref<TAB>remote" rows. --base-refs reads a saved for-each-ref instead of
+# The bases the base question offers, the one it opens on first, as
+# "ref<TAB>remote" rows. --base-refs reads saved lookup output instead of
 # asking the repository, which is how the tests and dry runs work.
 cmd_bases() {
-  local main='' base_refs='' base='' no_base=''
+  local main='' base_refs='' base='' vcs=''
 
   while [ $# -gt 0 ]; do
     case $1 in
@@ -311,28 +420,38 @@ cmd_bases() {
         base=$2
         shift 2
         ;;
-      --no-base)
-        no_base=1
-        shift
+      --vcs)
+        [ $# -ge 2 ] || usage_error 'bases: --vcs needs git or jj'
+        vcs=$2
+        shift 2
         ;;
       *) usage_error "bases: unknown option $1" ;;
     esac
   done
 
+  case $vcs in
+    git | jj) ;;
+    '') usage_error 'bases: need --vcs git or jj' ;;
+    *) usage_error "bases: --vcs takes git or jj, not $vcs" ;;
+  esac
   if [ -z "$main" ] && [ -z "$base_refs" ]; then
     usage_error 'bases: need --main DIR (or --base-refs FILE)'
   fi
-  [ -z "$base" ] || [ -z "$no_base" ] ||
-    usage_error 'bases: --base and --no-base answer the same question'
   # The refs are read from --main, so a directory that is not there is refused
   # here, by name: left to base_chain it reaches `cd` inside a subshell, whose
   # failure reads as a line number in this script rather than as a place that
   # does not exist. With --base-refs the directory is never read.
   if [ -z "$base_refs" ]; then
     [ -d "$main" ] || die "bases: no such directory: $main"
+    # jj is what reads a jj project, so say it is missing rather than report a
+    # bookmarks lookup that could not run, and name the floor this plugin takes.
+    if [ "$vcs" = jj ]; then
+      command -v jj >/dev/null 2>&1 ||
+        die 'bases: jj 0.47 or later is required to read a jj project, but jj was not found on PATH'
+    fi
   fi
 
-  base_chain "$main" "$base_refs" "$base" "$no_base" 'bases'
+  base_chain "$main" "$base_refs" "$base" "$vcs" 'bases'
 }
 
 # `new-work.sh preview ID --main DIR`

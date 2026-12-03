@@ -107,11 +107,11 @@ eq("bead_rows: issue_type", beads[3].issue_type, "bug")
 eq("bead_rows: priority", beads[3].priority, "2")
 eq("bead_rows: a missing field is empty, not nil", M.bead_rows("only-an-id")[1].priority, "")
 
--- base_rows: the ref and the remote it lives on. The empty ref is worktrunk's
--- own default, which is an answer.
-local bases = M.base_rows("origin/main\torigin\n\t\n")
+-- base_rows: the ref and the remote it lives on, empty for a ref on no remote.
+-- new-work.sh never prints a row without a ref, so neither does this.
+local bases = M.base_rows("origin/main\torigin\n@\t\n")
 eq("base_rows: a remote ref", bases[1], { ref = "origin/main", remote = "origin" })
-eq("base_rows: worktrunk's default", bases[2], { ref = "", remote = "" })
+eq("base_rows: a local ref", bases[2], { ref = "@", remote = "" })
 
 -- agent_from_state: the remembered agent, read the way the old float wrote it.
 eq("agent_from_state: a name", M.agent_from_state("agent=pi\n"), "pi")
@@ -137,8 +137,9 @@ eq("bead_question_title: nothing ready",
 local base_items = M.base_items(bases)
 eq("base_items: the opening answer first", base_items[1].id, "origin/main")
 eq("base_items: the remote is the subtitle", base_items[1].subtitle, "on origin")
-eq("base_items: worktrunk's default is not a ref", base_items[2].id, M.WT_DEFAULT)
-eq("base_items: and it is spelled out", base_items[2].title, "worktrunk's default")
+eq("base_items: a row with no remote says nothing", base_items[2].subtitle, "")
+eq("base_items: a row with no ref is not an answer",
+  #M.base_items(M.base_rows("origin/main\torigin\n\t\n")), 1)
 
 local agent_items = M.agent_items({ "pi", "claude" })
 eq("agent_items: the names in order", #agent_items, 3)

@@ -2,9 +2,10 @@
 # `new-work.sh branch-default` and `new-work.sh bases`.
 #
 # branch-default turns a bead's issue_type and id into the branch name the branch
-# question offers; bases resolves the ref a new branch starts from and the short
-# cycle of bases around it. The flow is create-only, so nothing lists the
-# branches that already exist any more.
+# question offers; bases resolves the ref a new branch starts from and the rows the
+# base question offers around it -- a git project's refs, or a jj project's
+# bookmarks. The flow is create-only, so nothing lists the branches that already
+# exist any more, and there is no row that leaves the choice to a tool.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -125,7 +126,7 @@ base_refs_file "$tmp/refs.head" \
   refs/remotes/origin/HEAD refs/remotes/origin/trunk \
   refs/remotes/origin/trunk '' refs/heads/main '' refs/heads/master ''
 run_bases 'origin/HEAD decides the opening answer' \
-  $'origin/trunk\torigin\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.head"
+  $'origin/trunk\torigin\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.head" --vcs git
 
 # A symref written straight at a local branch is no base this clone tracks, so
 # it is a miss like any other and the fixed chain speaks: a full refname would
@@ -135,7 +136,7 @@ base_refs_file "$tmp/refs.head-local" \
   refs/remotes/origin/main '' refs/heads/main '' refs/heads/master ''
 run_bases 'an origin/HEAD pointing out of refs/remotes falls back to the chain' \
   $'origin/main\torigin\n@\t\nmain\t\nmaster\t' \
-  --base-refs "$tmp/refs.head-local"
+  --base-refs "$tmp/refs.head-local" --vcs git
 
 # The target the symref names can be gone from the dump -- a branch deleted
 # upstream -- and then no record says which remote it lives on. The name still
@@ -143,43 +144,43 @@ run_bases 'an origin/HEAD pointing out of refs/remotes falls back to the chain' 
 base_refs_file "$tmp/refs.head-gone" \
   refs/remotes/origin/HEAD refs/remotes/origin/trunk refs/heads/main ''
 run_bases 'a dangling origin/HEAD still knows its remote' \
-  $'origin/trunk\torigin\n@\t\nmain\t' --base-refs "$tmp/refs.head-gone"
+  $'origin/trunk\torigin\n@\t\nmain\t' --base-refs "$tmp/refs.head-gone" --vcs git
 
 # Without origin/HEAD the order is origin/main, origin/master, main, master.
 base_refs_file "$tmp/refs.origin-main" \
   refs/remotes/origin/master '' refs/remotes/origin/main '' \
   refs/heads/main '' refs/heads/master ''
 run_bases 'origin/main comes before origin/master' \
-  $'origin/main\torigin\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.origin-main"
+  $'origin/main\torigin\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.origin-main" --vcs git
 
 base_refs_file "$tmp/refs.origin-master" \
   refs/remotes/origin/master '' refs/heads/main '' refs/heads/master ''
 run_bases 'origin/master is the opening answer when there is no origin/main' \
-  $'origin/master\torigin\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.origin-master"
+  $'origin/master\torigin\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.origin-master" --vcs git
 
 # A clone with no remotes at all: the last two fixed names are the local main
 # and master, and the cycle does not repeat the one it opened on.
 base_refs_file "$tmp/refs.local-main" refs/heads/main '' refs/heads/master ''
 run_bases 'a local main opens the cycle when the clone has no remotes' \
-  $'main\t\n@\t\nmaster\t' --base-refs "$tmp/refs.local-main"
+  $'main\t\n@\t\nmaster\t' --base-refs "$tmp/refs.local-main" --vcs git
 
 base_refs_file "$tmp/refs.local-master" refs/heads/master ''
 run_bases 'a local master opens it when there is no main at all' \
-  $'master\t\n@\t' --base-refs "$tmp/refs.local-master"
+  $'master\t\n@\t' --base-refs "$tmp/refs.local-master" --vcs git
 
 # Refs are compared as whole refnames, so a branch that merely looks like main --
 # or sits under it -- leaves nothing resolvable and @ opens.
 base_refs_file "$tmp/refs.maint" refs/heads/maint ''
 run_bases 'a local maint is not the main entry' \
-  $'@\t' --base-refs "$tmp/refs.maint"
+  $'@\t' --base-refs "$tmp/refs.maint" --vcs git
 
 base_refs_file "$tmp/refs.topic" refs/heads/main/topic ''
 run_bases 'refs/heads/main/topic is not main' \
-  $'@\t' --base-refs "$tmp/refs.topic"
+  $'@\t' --base-refs "$tmp/refs.topic" --vcs git
 
 base_refs_file "$tmp/refs.none"
 run_bases 'no refs at all opens on @, and @ is the whole cycle' \
-  $'@\t' --base-refs "$tmp/refs.none"
+  $'@\t' --base-refs "$tmp/refs.none" --vcs git
 
 # A configured base is the opening answer whatever it names, and the remote it
 # carries comes from the ref record -- upstream/main is on upstream, not origin.
@@ -187,22 +188,22 @@ base_refs_file "$tmp/refs.upstream" \
   refs/remotes/upstream/main '' refs/heads/main '' refs/heads/master ''
 run_bases '--base is the opening answer, on its own remote' \
   $'upstream/main\tupstream\n@\t\nmain\t\nmaster\t' \
-  --base-refs "$tmp/refs.upstream" --base upstream/main
+  --base-refs "$tmp/refs.upstream" --base upstream/main --vcs git
 
 # A slash is not what makes a ref remote-tracking: feat/x is a local branch and
 # carries no remote, so the tab does not try to fetch it.
 base_refs_file "$tmp/refs.feat" refs/heads/feat/x '' refs/heads/main '' refs/heads/master ''
 run_bases 'a local branch keeps an empty remote, slash or no slash' \
-  $'feat/x\t\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.feat" --base feat/x
+  $'feat/x\t\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.feat" --base feat/x --vcs git
 
 # --base can also be the refname it really is. Every row here speaks the short
 # name, and a base left whole matches no ref record: it would read as local and
 # the tab would skip the fetch it needs.
 run_bases 'a full refname --base resolves to its short name and remote' \
   $'origin/main\torigin\n@\t\nmain\t\nmaster\t' \
-  --base-refs "$tmp/refs.base" --base refs/remotes/origin/main
+  --base-refs "$tmp/refs.base" --base refs/remotes/origin/main --vcs git
 run_bases 'a refs/heads --base resolves to the local branch' \
-  $'main\t\n@\t\nmaster\t' --base-refs "$tmp/refs.base" --base refs/heads/main
+  $'main\t\n@\t\nmaster\t' --base-refs "$tmp/refs.base" --base refs/heads/main --vcs git
 
 # ... and a local name stays local even when a remote has a branch of the same
 # name: what makes a base remote-tracking is its ref record, not a name a remote
@@ -210,23 +211,70 @@ run_bases 'a refs/heads --base resolves to the local branch' \
 base_refs_file "$tmp/refs.feat-shared" \
   refs/remotes/origin/feat/x '' refs/heads/feat/x '' refs/heads/main ''
 run_bases 'a local --base a remote also has stays local' \
-  $'feat/x\t\n@\t\nmain\t' --base-refs "$tmp/refs.feat-shared" --base feat/x
+  $'feat/x\t\n@\t\nmain\t' --base-refs "$tmp/refs.feat-shared" --base feat/x --vcs git
 
 # A base this clone has not fetched, or has just deleted, is still the answer:
 # the picker does not get to refuse it, and main and master are still offered.
 run_bases 'an --base that resolves to nothing is still the answer' \
-  $'refresh\t\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.base" --base refresh
+  $'refresh\t\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.base" --base refresh --vcs git
 
-# --no-base is the wt default sentinel: an empty ref field, then the same
-# cycle, because ctrl-r still moves off it.
-run_bases '--no-base opens on an empty ref' \
-  $'\t\n@\t\nmain\t\nmaster\t' --base-refs "$tmp/refs.base" --no-base
+# The row that used to mean "let the tool choose" is gone, and no row of either
+# VCS takes an empty ref in its place: a base is a ref the tab can be given.
+#
+# bases_no_empty_ref <case name> [args...]
+bases_no_empty_ref() {
+  local name=$1
+  shift
+  ran=$((ran + 1))
+  ./new-work.sh bases "$@" >"$tmp/out" 2>"$tmp/err"
+  local status=$?
+  if [ "$status" -ne 0 ]; then
+    fail "bases: $name" "exit $status: $(cat "$tmp/err")"
+  elif [ ! -s "$tmp/out" ]; then
+    fail "bases: $name" 'no rows at all'
+  elif grep -q $'^\t' "$tmp/out"; then
+    fail "bases: $name" "a row names no ref: $(cat "$tmp/out")"
+  fi
+}
+bases_no_empty_ref 'the git cycle has no default row' \
+  --vcs git --base-refs "$tmp/refs.base"
+
+# A jj project's rows are its bookmarks: the one the clone follows first, then
+# the rest in the order jj prints them. A bookmark that is on a remote says
+# which one, so the tab can fetch it; one that is on no remote says nothing, so
+# nothing is fetched for it.
+run_bases 'jj rows are its bookmarks, the one the clone follows first' \
+  $'main\torigin\nfeat/x1\tupstream\nlocal-only\t' \
+  --vcs jj --base-refs test/fixtures/jj-bookmarks.json
+bases_no_empty_ref 'the jj bookmarks have no default row either' \
+  --vcs jj --base-refs test/fixtures/jj-bookmarks.json
+
+# jj reports the git repository behind a colocated checkout as a remote named
+# "git", and it refuses to fetch from it. That is not a remote a base can be
+# fetched from, so a bookmark that is only on it is a local bookmark. The two
+# records are on one line because jj prints one JSON object after another with
+# nothing between them.
+printf '%s' '{"name":"main","target":["6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e"]}{"name":"main","remote":"git","target":["6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e"],"tracking_target":["6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e"]}' \
+  >"$tmp/jj-git-remote.json"
+run_bases 'the git remote jj reports is no remote to fetch' \
+  $'main\t' --vcs jj --base-refs "$tmp/jj-git-remote.json"
+
+# A jj --base opens on that bookmark, carrying the remote the bookmark record
+# names.
+run_bases 'a jj --base opens on the bookmark, on its remote' \
+  $'feat/x1\tupstream\nlocal-only\t\nmain\torigin' \
+  --vcs jj --base-refs test/fixtures/jj-bookmarks.json --base feat/x1
+
+# A jj checkout with no bookmarks yet still has a current commit to start from.
+: >"$tmp/jj-none.json"
+run_bases 'a jj checkout with no bookmarks offers its current commit' \
+  $'@\t' --vcs jj --base-refs "$tmp/jj-none.json"
 
 # --base-refs is the whole source, so --main is never opened -- and a directory
 # that is not there therefore costs nothing.
 run_bases '--base-refs is read instead of --main' \
   $'origin/main\torigin\n@\t\nmain\t\nmaster\t' \
-  --main "$tmp/nowhere" --base-refs "$tmp/refs.base"
+  --main "$tmp/nowhere" --base-refs "$tmp/refs.base" --vcs git
 
 # The refusals. An unreadable fixture is a read that failed, and it says so once
 # and under the verb that ran: the shell's own `line NNN: ... No such file or
@@ -265,14 +313,29 @@ bases_refuses() {
 
 bases_dies 'an unreadable --base-refs' \
   "bases: could not read the refs of $tmp/no-such-refs" \
-  --base-refs "$tmp/no-such-refs"
+  --base-refs "$tmp/no-such-refs" --vcs git
 bases_dies 'a --main that is not there' \
-  "bases: no such directory: $tmp/nowhere" --main "$tmp/nowhere"
+  "bases: no such directory: $tmp/nowhere" --main "$tmp/nowhere" --vcs git
 bases_refuses 'neither --main nor --base-refs' \
-  'bases: need --main DIR (or --base-refs FILE)'
-bases_refuses '--base with --no-base' \
-  'bases: --base and --no-base answer the same question' \
-  --base-refs "$tmp/refs.base" --base refresh --no-base
+  'bases: need --main DIR (or --base-refs FILE)' --vcs git
+bases_refuses 'no --vcs' 'bases: need --vcs git or jj' \
+  --base-refs "$tmp/refs.base"
+bases_refuses 'a --vcs that is neither' \
+  'bases: --vcs takes git or jj, not svn' \
+  --base-refs "$tmp/refs.base" --vcs svn
+
+# --no-base was the answer that left the choice to worktrunk. There is no such
+# answer any more, so the flag is unknown now -- and the usage that comes back
+# with the refusal offers no such row.
+bases_refuses '--no-base is not a base any more' \
+  'bases: unknown option --no-base' \
+  --vcs git --base-refs "$tmp/refs.base" --no-base
+ran=$((ran + 1))
+if tail -n +2 "$tmp/err" | grep -q -- '--no-base'; then
+  fail 'bases: the usage no longer offers --no-base' "usage: $(cat "$tmp/err")"
+elif ! grep -q -- '--vcs git|jj' "$tmp/err"; then
+  fail 'bases: the usage names --vcs' "usage: $(cat "$tmp/err")"
+fi
 
 # Reading the refs out of a real repository: --main with no fixture. Its one
 # branch is trunk, which is none of the names the chain knows.
@@ -281,12 +344,30 @@ git init -q "$tmp/base-repo" && git -C "$tmp/base-repo" -c user.email=t@example.
   -c user.name=t commit -q --allow-empty -m init &&
   git -C "$tmp/base-repo" branch -m trunk
 printf '@\t\n' >"$tmp/base.expected"
-./new-work.sh bases --main "$tmp/base-repo" >"$tmp/out" 2>"$tmp/err"
+./new-work.sh bases --main "$tmp/base-repo" --vcs git >"$tmp/out" 2>"$tmp/err"
 status=$?
 if [ "$status" -ne 0 ]; then
   fail 'bases from a repository' "exit $status: $(cat "$tmp/err")"
 elif ! diff -u "$tmp/base.expected" "$tmp/out"; then
   fail 'bases from a repository' 'output differs from the expected cycle'
+fi
+
+# ... and a real jj repository agrees with the fixture: a colocated checkout
+# whose only remote is jj's own git store. Its bookmarks are the rows, the one
+# the clone follows first, and neither carries a remote to fetch.
+ran=$((ran + 1))
+git init -q -b main "$tmp/jj-repo" &&
+  git -C "$tmp/jj-repo" -c user.email=t@example.com -c user.name=t \
+    commit -q --allow-empty -m init &&
+  ( cd "$tmp/jj-repo" && jj git init --colocate >/dev/null 2>&1 &&
+    jj bookmark create feat/x1 -r main >/dev/null 2>&1 )
+printf 'main\t\nfeat/x1\t\n' >"$tmp/jj.expected"
+./new-work.sh bases --main "$tmp/jj-repo" --vcs jj >"$tmp/out" 2>"$tmp/err"
+status=$?
+if [ "$status" -ne 0 ]; then
+  fail 'bases from a jj repository' "exit $status: $(cat "$tmp/err")"
+elif ! diff -u "$tmp/jj.expected" "$tmp/out"; then
+  fail 'bases from a jj repository' 'output differs from the bookmarks'
 fi
 
 if [ "$fails" -ne 0 ]; then
