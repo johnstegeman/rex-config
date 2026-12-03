@@ -131,12 +131,13 @@ process of the flow's writes to that repository.
 **In a git project** the checkout is `git worktree add -b <branch> <dir> <base>`:
 a new branch of its own, checked out in a new directory. **In a jj project** it
 is `jj workspace add --colocate --name <name> <dir> -r <base>`: a second working
-copy of the same repository, registered under the name you answered, with a
-fresh working copy commit on top of the base. The branch is named after that, by
-`jj bookmark create <branch> -r @` inside the new workspace, because a
-workspace's own name is not a branch — and a workspace that was made while the
-bookmark was not says so, and names `jj bookmark set <branch> -r @` as the
-command that finishes the job.
+copy of the same repository, registered under the sanitized name you answered —
+`feat/x` becomes the directory `feat-x`, and that is what `jj workspace list`
+shows — with a fresh working copy commit on top of the base. The branch is named
+after that, by `jj bookmark create <branch> -r @` inside the new workspace,
+because a workspace's own name is not a branch — and a workspace that was made
+while the bookmark was not says so, and names `jj bookmark set <branch> -r @` as
+the command that finishes the job.
 
 Both put the directory beside the `main` checkout you work in — `<wrapper>/<name>`
 in the wrapper layout below — and neither runs any setup afterwards: no install,
@@ -202,8 +203,8 @@ looked up through your shell):
   `jj workspace add --colocate`. A jj that is not installed is a loud error
   naming this floor, rather than a directory read as a plain git
   repository.
-- **git 2.31 or newer**, for a git project and for the recipes below. The floor
-  is one word: the flow asks git for the project's common directory in its
+- **git 2.31 or newer**, for a git project and for the recipes below. One word
+  sets that floor: the flow asks git for the project's common directory in its
   absolute form, `rev-parse --path-format=absolute --git-common-dir`, and
   `--path-format` arrived in 2.31. Every other git command here (`worktree list
   --porcelain`, `worktree add -b`, `rev-parse --verify`, `check-ref-format`)
@@ -297,12 +298,13 @@ ln -sf ~/.config/rex/rex-config/fish/functions/jinit.fish  ~/.config/fish/functi
 ln -sf ~/.config/rex/rex-config/fish/functions/jclone.fish ~/.config/fish/functions/jclone.fish
 ```
 
-`~/.config/fish/functions` already holds older copies of all four names on this
-machine; a link replaces the copy, so what fish runs is what this repository
-holds, and an update here is an update there. Copying the four files in by hand
-works as well, and then keeping them in step is yours to do. A new shell picks
-the file up, and `functions --details ginit` prints which file a name resolves
-to.
+`~/.config/fish/functions` already holds older copies of `ginit` and `gclone` on
+this machine, from before they lived here; `jinit` and `jclone` are new, so
+there is nothing of theirs to replace. A link replaces whatever copy is there,
+so what fish runs is what this repository holds, and an update here is an update
+there. Copying the four files in by hand works as well, and then keeping them in
+step is yours to do. A new shell picks the file up, and `functions --details
+ginit` prints which file a name resolves to.
 
 ## Options
 
@@ -410,8 +412,10 @@ the branch name exactly as it was answered (`bug/58h`).
 - The jj workspace was made and the bookmark was not: the line says the
   workspace exists where it is, and names `jj bookmark set <branch> -r @` as the
   command to run in it. Nothing is lost but the naming.
-- `jq` is missing: the bead rows cannot be read, and the error says so and names
-  the directory it tried, before any question is asked.
+- `jq` is missing: the bead rows cannot be read, and the error says so before any
+  question is asked. It names `jq` and the `PATH` it was looked for on, not a
+  directory — the directory is the other error of that same read, the one that
+  says where the ready beads could not be read from.
 - The tab was made but the app could not be switched to it: the error says the
   tab was created and names what failed. The tab is still there.
 - The tab could not be made at all: the error names what Rex said, and — since
