@@ -69,9 +69,17 @@ mkdir -p "$bin" "$start"
 # otherwise, fails only the subcommand GIT_FAIL names (a fetch that fails must not
 # stop the create), and makes the directory `worktree add` was pointed at, because
 # a real one does and the wrapper enters it afterwards.
+#
+# It also says something, the way a real git does: one line on stdout when it
+# succeeds and one on stderr every time. A stand-in that stayed silent would make
+# "the pane said nothing" pass for free, and the two claims this wrapper makes
+# about output -- the fetch's words are dropped, git's own words are not -- would
+# be asserted against nothing.
 cat >"$bin/git" <<'EOF'
 #!/bin/sh
+words=$*
 sub=${1:-}
+printf 'git err: %s\n' "$words" >&2
 printf '%s GIT_TERMINAL_PROMPT=%s\n' "$sub" "${GIT_TERMINAL_PROMPT-unset}" \
   >>"${GIT_ENV:-/dev/null}"
 for word in "$@"; do printf '%s\n' "$word" >>"${GIT_WORDS:-/dev/null}"; done
@@ -88,6 +96,7 @@ if [ "$sub" = worktree ] && [ "${2:-}" = add ]; then
   fi
   mkdir -p -- "${1:-}" 2>/dev/null
 fi
+printf 'git out: %s\n' "$words"
 exit 0
 EOF
 
@@ -217,14 +226,23 @@ if [ ! -s "$tmp/git-env" ] || grep -qv 'GIT_TERMINAL_PROMPT=0$' "$tmp/git-env"; 
   fail "git runs with GIT_TERMINAL_PROMPT=0" "recorded: $(cat "$tmp/git-env" 2>/dev/null)"
 fi
 
-# The fetch and the create are the pane's business and say nothing on its stdout:
-# the agent and the shell are what wrote there, and a fetch that added a line of
-# its own -- git's progress, say -- would sit in the middle of their answers.
+# The fetch says nothing at all on the pane -- its output is redirected into
+# nothing, so neither its progress nor its errors reach the person -- while the
+# create's own words do, because the create is the step being watched. So the
+# pane's stdout is git's create line, then the agent, then the shell, and nothing
+# else; and no word of the fetch is anywhere on it.
 ran=$((ran + 1))
-printf 'agent pwd: %s\nagent arg: /brainstorming for bead p-1\nshell pwd: %s\nshell args: -l\n' \
-  "$dest" "$dest" >"$tmp/want"
+printf 'git out: worktree add -b feat/x1 %s origin/main\n' "$dest" >"$tmp/want"
+printf 'agent pwd: %s\nagent arg: /brainstorming for bead p-1\n' "$dest" >>"$tmp/want"
+printf 'shell pwd: %s\nshell args: -l\n' "$dest" >>"$tmp/want"
 if ! diff -u "$tmp/want" "$tmp/out"; then
-  fail "a create adds nothing to the pane's stdout"
+  fail "the fetch adds nothing to the pane, and the create's words are all git says"
+fi
+
+ran=$((ran + 1))
+if grep -qE '^git (out|err): fetch ' "$tmp/out" "$tmp/err"; then
+  fail "the fetch's own output is dropped" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
 # No ref: the base checkout's HEAD is what the branch starts from, so the create
@@ -293,9 +311,18 @@ if ! grep -qxF 'rex-config: could not fetch origin; feat/x1 starts from origin/m
   fail "a failed fetch names the remote, the branch and the ref" "stderr: $(cat "$tmp/err")"
 fi
 
+# One line of the wrapper's own: git's create says its own words above it, and
+# what the count pins is that the fetch's failure cost exactly one sentence, not a
+# paragraph. The fetch's own error is part of the output that is dropped.
 ran=$((ran + 1))
-if [ "$(wc -l <"$tmp/err" | tr -d ' ')" -ne 1 ]; then
-  fail "a failed fetch says exactly one line" "stderr: $(cat "$tmp/err")"
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed fetch says exactly one rex-config line" "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if grep -qE '^git (out|err): fetch ' "$tmp/out" "$tmp/err"; then
+  fail "a failed fetch's own error is dropped" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
 fi
 
 ran=$((ran + 1))
@@ -333,9 +360,13 @@ if ! grep -qx "shell pwd: $start" "$tmp/out"; then
     "output: $(cat "$tmp/out")"
 fi
 
+# Exactly one line of the wrapper's own, and git's own words above it: the create
+# is not silenced on its way out, so a real `git worktree add` says `fatal: ...`
+# on this pane and the wrapper adds one sentence saying which step failed. What is
+# counted is the wrapper's line, not the total -- the total is git's to fill.
 ran=$((ran + 1))
-if [ "$(wc -l <"$tmp/err" | tr -d ' ')" -ne 1 ]; then
-  fail "a failed create says exactly one line" "stderr: $(cat "$tmp/err")"
+if [ "$(grep -c '^rex-config:' "$tmp/err")" -ne 1 ]; then
+  fail "a failed create says exactly one rex-config line" "stderr: $(cat "$tmp/err")"
 fi
 
 ran=$((ran + 1))
@@ -344,6 +375,18 @@ if ! grep -qF "rex-config: could not create feat/x1 at $dest" "$tmp/err" \
   || ! grep -q 'not starting agent' "$tmp/err"; then
   fail "a failed create names the branch, the path, the step and what happens next" \
     "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -q 'git err: worktree add' "$tmp/err"; then
+  fail "a failed create leaves git's own words on the pane" \
+    "stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+printf 'shell pwd: %s\nshell args: -l\n' "$start" >"$tmp/want"
+if ! diff -u "$tmp/want" "$tmp/out"; then
+  fail "a failed create adds nothing of its own to the pane's stdout"
 fi
 
 # A destination that is already there -- a stale directory from an earlier run,
@@ -389,6 +432,30 @@ ran=$((ran + 1))
 if ! grep -q 'rex-config:' "$tmp/err" || ! grep -q 'feat/x1' "$tmp/err"; then
   fail "an empty path is named as the caller's mistake, with the branch" \
     "stderr: $(cat "$tmp/err")"
+fi
+
+# A mode that is neither create nor attach: a caller bug, refused by name like
+# the two above rather than quietly treated as an attach -- an attach would put an
+# existing branch in a directory nobody asked for.
+dest=$tmp/bad-mode
+rm -rf -- "$dest"
+ran=$((ran + 1))
+run_wrapper feat/x1 git feat-x1 origin/main origin "$dest" switch agent "/brainstorming"
+if grep -qx 'worktree' "$tmp/git-words" 2>/dev/null; then
+  fail "an unrecognised mode never reaches git's worktree step" \
+    "git was given: $(cat "$tmp/git-words")"
+fi
+
+ran=$((ran + 1))
+if grep -q "agent pwd" "$tmp/out" || ! grep -qx "shell pwd: $start" "$tmp/out"; then
+  fail "an unrecognised mode starts no agent and still leaves a shell" \
+    "output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+fi
+
+ran=$((ran + 1))
+if ! grep -qxF 'rex-config: switch is not create or attach; feat/x1 was not created' \
+  "$tmp/err"; then
+  fail "an unrecognised mode is refused by name" "stderr: $(cat "$tmp/err")"
 fi
 
 # A create that answered success while the directory is not there -- the shape a
@@ -635,27 +702,42 @@ fi
 # pane with no shell at all. The wrapper says which words are missing -- all
 # eight, so a caller that sent seven learns about the eighth -- and opens the
 # shell anyway.
-for run_shell in $shells; do
-  shell_name=${run_shell##*/}
-  ran=$((ran + 1))
-  (
-    cd "$start" || exit 1
-    SHELL=$tmp/shell PATH=$bin:$PATH
-    export SHELL PATH
-    "$run_shell" -c "$script" sh feat/x1
-  ) >"$tmp/out" 2>"$tmp/err" </dev/null
-  status=$?
-  if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $start" "$tmp/out"; then
-    fail "too few parameters still leave a shell ($shell_name)" \
-      "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
-  fi
+#
+# It is run twice on every sh: once with a single word, and once with exactly the
+# seven values and no agent word. The second is the boundary the guard and the
+# shift have to agree on -- `[ "$#" -lt 8 ]` must refuse what `shift 7` would
+# then survive -- so a guard that drifted to seven, or a shift that drifted to
+# eight, is caught here rather than in a pane.
+short_parameters() {
+  local label=$1
+  shift
+  local run_shell shell_name
+  for run_shell in $shells; do
+    shell_name=${run_shell##*/}
+    ran=$((ran + 1))
+    (
+      cd "$start" || exit 1
+      SHELL=$tmp/shell PATH=$bin:$PATH
+      export SHELL PATH
+      "$run_shell" -c "$script" sh "$@"
+    ) >"$tmp/out" 2>"$tmp/err" </dev/null
+    status=$?
+    if [ "$status" -ne 0 ] || ! grep -qx "shell pwd: $start" "$tmp/out"; then
+      fail "$label still leaves a shell ($shell_name)" \
+        "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
+    fi
 
-  ran=$((ran + 1))
-  if ! grep -q 'branch, vcs, name, ref, remote, path, mode and agent' "$tmp/err"; then
-    fail "too few parameters name all eight words ($shell_name)" \
-      "stderr: $(cat "$tmp/err")"
-  fi
-done
+    ran=$((ran + 1))
+    if ! grep -q 'branch, vcs, name, ref, remote, path, mode and agent' "$tmp/err"; then
+      fail "$label names all eight words ($shell_name)" \
+        "stderr: $(cat "$tmp/err")"
+    fi
+  done
+}
+
+short_parameters "one parameter" feat/x1
+short_parameters "the seven values and no agent" \
+  feat/x1 git feat-x1 "" "" "$tmp/seven-words" create
 
 # $SHELL naming a program that is not installed: exec'ing it would leave the pane
 # dead with exit 127, so the plain sh is the fallback. That sh is not a stub, so
@@ -674,9 +756,9 @@ if [ "$status" -ne 0 ] || ! grep -qx "fallback shell pwd: $dest" "$tmp/out"; the
 fi
 
 # A vcs this tab cannot create yet: nothing is mutated, the one line names the
-# branch, the path and the vcs, no agent starts, and the shell still opens in the
-# tab's directory. (The jj create is the tab's next step, and it replaces this
-# refusal rather than arriving as a silent git fallback.)
+# branch and the vcs, no agent starts, and the shell still opens in the tab's
+# directory. (The jj create is the tab's next step, and it replaces this refusal
+# rather than arriving as a silent git fallback.)
 dest=$tmp/jj
 rm -rf -- "$dest"
 ran=$((ran + 1))
@@ -693,10 +775,9 @@ if grep -q "agent pwd" "$tmp/out" || ! grep -qx "shell pwd: $start" "$tmp/out"; 
 fi
 
 ran=$((ran + 1))
-if ! grep -q 'rex-config:' "$tmp/err" || ! grep -qF "$dest" "$tmp/err" \
-  || ! grep -q 'feat/x1' "$tmp/err"; then
-  fail "an unsupported vcs names the branch, the path and the vcs" \
-    "stderr: $(cat "$tmp/err")"
+if ! grep -qxF 'rex-config: creating a checkout for feat/x1 in a jj checkout is not in this tab yet; feat/x1 was not created' \
+  "$tmp/err"; then
+  fail "an unsupported vcs names the branch and the vcs" "stderr: $(cat "$tmp/err")"
 fi
 
 

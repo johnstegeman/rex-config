@@ -552,11 +552,6 @@ shift 7
 # anything below can reach the network.
 export GIT_TERMINAL_PROMPT=0
 
-# Named once so the messages below can name what is not started even when no
-# agent was asked for: "not starting " is not a sentence. ${1-} rather than $1
-# because a caller that sent the eight values with an empty last one leaves this
-# an empty word rather than an unset one, and `nounset` would end this wrapper
-# before it could open a shell.
 # The agent word, which may be empty: the agent question's "(none)" is an answer,
 # and the pane then goes straight to the shell. The guard above is what makes it
 # safe to read here -- the word may be empty, but it is always there.
@@ -589,8 +584,8 @@ fi
 case $vcs in
   git) ;;
   *)
-    printf 'rex-config: %s was not created at %s: creating a %s checkout is not in this tab yet; not starting %s\n' \
-      "$branch" "$path" "$vcs" "$what" >&2
+    printf 'rex-config: creating a checkout for %s in a %s checkout is not in this tab yet; %s was not created\n' \
+      "$branch" "$vcs" "$branch" >&2
     leave_shell
     ;;
 esac
@@ -622,17 +617,26 @@ fetch_remote() {
 # attaches a branch that already exists. The path is the caller's, so git's reply
 # is not read at all, and the ref is sent only when there is one -- an empty word
 # would ask git for a revision nobody named, while the base checkout's HEAD is
-# what a branch starts from when the question named nothing.
+# what a branch starts from when the question named nothing. A mode that is
+# neither is a caller bug, refused by name here like the path guards above: an
+# attach on a word nobody defined would put a branch in a directory nobody asked
+# for.
 create_worktree() {
-  if [ "$mode" = create ]; then
-    if [ -n "$ref" ]; then
-      git worktree add -b "$branch" "$path" "$ref"
-    else
-      git worktree add -b "$branch" "$path"
-    fi
-  else
-    git worktree add "$path" "$branch"
-  fi
+  case $mode in
+    create)
+      if [ -n "$ref" ]; then
+        git worktree add -b "$branch" "$path" "$ref"
+      else
+        git worktree add -b "$branch" "$path"
+      fi
+      ;;
+    attach) git worktree add "$path" "$branch" ;;
+    *)
+      printf 'rex-config: %s is not create or attach; %s was not created\n' \
+        "$mode" "$branch" >&2
+      leave_shell
+      ;;
+  esac
 }
 
 # A fetch that fails does not cost the work: one line says the ref is as it was,
