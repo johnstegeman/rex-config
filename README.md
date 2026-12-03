@@ -286,6 +286,34 @@ seed; nothing else here does.
 Press the key from inside `<wrapper>/main` and the new checkout appears in the
 wrapper beside it.
 
+### Setting up a project
+
+Both kinds of recipe want the remote to exist first, and both leave a wrapper
+whose `main` checkout is where the flow starts.
+
+A NEW project — the remote must be plain and empty (no README, no `.gitignore`):
+
+```bash
+gh repo create myproj --private                   # or create an empty repo in the UI
+cd ~/Projects
+ginit myproj git@github.com:you/myproj.git       # the git wrapper
+jinit myproj git@github.com:you/myproj.git       # or the jj twin
+```
+
+An EXISTING project:
+
+```bash
+cd ~/Projects
+gclone git@github.com:someone/thing.git thing    # the git wrapper
+jclone git@github.com:someone/thing.git thing    # or the jj twin
+```
+
+Either way, `cd myproj/main` and the first `ctrl+space>n` creates
+`myproj/<branch>` beside it. `ginit` and `jinit` mint a beads database and
+push it to the remote; `gclone` and `jclone` recover the one already there with
+`bd bootstrap`. Note the argument order: the two `init` recipes take the
+directory first, the two `clone` recipes take the remote first.
+
 ### Installing the recipes
 
 fish looks a function up by file name in `~/.config/fish/functions`, so link the
