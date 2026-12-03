@@ -4,28 +4,28 @@
 # The end state this test holds ginit to:
 #
 #   <wrapper>/.git     a BARE repo whose origin is the remote, HEAD on main
-#   <wrapper>/main     main's worktree, created by `wt switch main` (so the
-#                      seeded post-start hooks run)
+#   <wrapper>/main     main's worktree, created by plain `git worktree add main
+#                      main`
 #   <wrapper>/.beads   a fresh beads db at the wrapper root, dolt remote = the
 #                      git remote, pushed
 #   <wrapper>/         and no .jj anywhere, no setup worktree, no chore/setup
-#                      branch left behind
+#                      branch left behind, no hook file
 #
 # ginit is gclone's sibling: same wrapper shape, but the repo is created here
 # rather than recovered, so the first commit is a SEED ginit writes itself
-# (README, .gitignore, .worktreeinclude, .config/wt.toml) and beads is minted
-# with `bd init` instead of bootstrapped.
+# (README.md and .gitignore only, because the flow runs no setup of its own) and
+# beads is minted with `bd init` instead of bootstrapped.
 #
-# The function under test is the DEVELOPER's file: it lives in
-# ~/.config/fish/functions, it is not in this repo and it is not versioned. The
-# test reads it from ${GINIT_FILE:-$HOME/.config/fish/functions/ginit.fish} and
-# FAILS -- it does not skip -- when it is not there, naming the path it wanted.
+# The function under test is a REPO file: it lives at fish/functions/ginit.fish,
+# versioned with the flow it serves and installed into ~/.config/fish/functions
+# by the README's install step. The test reads it from
+# ${GINIT_FILE:-$PWD/fish/functions/ginit.fish} and FAILS -- it does not skip --
+# when it is not there, naming the path it wanted.
 #
 # What is real and what is a stand-in:
 #
-#   real     git, worktrunk (the whole point: `wt switch` must create the worktree
-#            and run its hooks, and a create through `wt switch --create` must
-#            inherit them), fish, and the fish function itself
+#   real     git, fish, and the fish function itself (a worktree created with
+#            plain `git worktree add` is what the flow expects to find)
 #   stand-in bd, because a real init plus dolt push costs seconds and this file
 #            runs in the default `bash test/run.sh`. The stand-in records every
 #            call (cwd and arguments) and leaves the files bd leaves, so the shape
@@ -40,8 +40,8 @@ cd "$(dirname "$0")/.." || exit 1
 fails=0
 ran=0
 # The physical path: on macOS /var is a symlink to /private/var, so the /var form
-# mktemp prints would never equal the paths git and worktrunk answer with, and
-# every path assertion below would fail for the wrong reason.
+# mktemp prints would never equal the paths git answers with, and every path
+# assertion below would fail for the wrong reason.
 tmp=$(cd "$(mktemp -d)" && pwd -P) || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
@@ -52,43 +52,21 @@ fail() {
     printf '  %s\n' "$2"
   fi
 }
-
-# hook_ran_since LOGROOT MARKER -> prints the log of a post-start hook worktrunk
-# ran after MARKER was touched, once one appears (up to ~5 s), else nothing.
-# Two reasons for looking rather than naming the file: post-start hooks are
-# BACKGROUNDED, so the log can land just after the command that triggered them
-# has returned; and worktrunk names the per-worktree log directory itself, so a
-# hard-coded path is a guess about its scheme rather than an assertion about the
-# hook.
-hook_ran_since() {
-  local i=0 log
-  while [ "$i" -lt 100 ]; do
-    log=$(find "$1" -path '*/post-start/copy.log' -newer "$2" -print 2>/dev/null | head -1)
-    if [ -n "$log" ]; then
-      printf '%s\n' "$log"
-      return 0
-    fi
-    sleep 0.05
-    i=$((i + 1))
-  done
-  return 1
-}
-
 # A missing tool is a broken machine, not a passing test: say so loudly rather
 # than letting the cases below pass for the wrong reason.
-for tool in fish git wt; do
+for tool in fish git; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     printf 'ginit_test: %s is required to run this test and is not on PATH\n' "$tool" >&2
     exit 1
   fi
 done
 
-export GINIT_FILE=${GINIT_FILE:-$HOME/.config/fish/functions/ginit.fish}
+export GINIT_FILE=${GINIT_FILE:-$PWD/fish/functions/ginit.fish}
 export HIJACK=$tmp/hijack
 if [ ! -f "$GINIT_FILE" ]; then
   ran=$((ran + 1))
   fail "ginit.fish is missing" "$GINIT_FILE"
-  printf '  the function is a developer file in ~/.config/fish/functions, not a repo file\n'
+  printf '  the recipe is a repo file at fish/functions/ginit.fish; install it with the README step\n'
   exit 1
 fi
 
@@ -117,6 +95,8 @@ esac
 exit 0
 STUB
 chmod +x "$shim/bd"
+# the PATH without the stand-ins, for the opt-in pass that wants the real bd
+base_path=$PATH
 export PATH=$shim:$PATH
 
 # A `cd` that refuses to change directory, ahead of everything else on
@@ -133,14 +113,31 @@ function cd
 end
 FISH
 
+# worktrunk is gone from this flow, and this guard is what makes that a test
+# rather than a preference: `wt` is an executable that records the call and
+# refuses, so a recipe that still reached for worktrunk fails loudly instead of
+# quietly building the same directory another way. It models none of worktrunk's
+# behaviour -- there is nothing left to model.
+guards=$tmp/guards
+mkdir -p "$guards"
+export WT_LOG=$tmp/wt-log
+: >"$WT_LOG"
+cat >"$guards/wt" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$WT_LOG"
+printf 'wt: refused (the recipe builds the wrapper with plain git)\n' >&2
+exit 1
+STUB
+chmod +x "$guards/wt"
+export PATH=$guards:$PATH
+
 # run_ginit WORKDIR ARGS... ; stdout in $tmp/out, stderr in $tmp/err, and the
 # function's OWN exit status in $status -- which is the whole contract.
 #
 # `fish --no-config` because the developer's own config.fish activates mise and
 # rewrites the PATH; the function is sourced by path instead. Its own directory
-# goes on fish_function_path after the refusing `cd` above, and it is also where
-# `wt` (worktrunk's shell integration) is autoloaded from -- so the function runs
-# here in the namespace it really runs in. stdin is /dev/null
+# goes on fish_function_path after the refusing `cd` above, so the function is
+# found where it is installed. stdin is /dev/null
 # because bd detects a non-TTY and takes its non-interactive defaults; a pane with
 # nobody at the keyboard is that case too.
 run_ginit() {
@@ -158,11 +155,18 @@ git init -q --bare -b main "$remote" || exit 1
 
 # The wrapper under test, from an empty remote, built exactly as a person would
 # run it: from $tmp, into a directory that does not exist yet.
-touch "$tmp/marker"
 run_ginit "$tmp" w "$remote"
 ran=$((ran + 1))
 if [ "$status" -ne 0 ]; then
   fail "ginit exits 0 for a fresh wrapper" "exit $status: $(cat "$tmp/err")$(cat "$tmp/out")"
+fi
+
+# Nothing above reached for worktrunk: the guard refuses it, so a call would have
+# failed that run and is recorded here either way.
+ran=$((ran + 1))
+if [ -s "$WT_LOG" ]; then
+  fail "ginit builds the wrapper with plain git, calling no worktrunk" \
+    "wt was called: [$(paste -sd';' "$WT_LOG")]"
 fi
 
 # 1. A BARE .git at the wrapper, pointing at the remote, and no jj repo anywhere.
@@ -183,9 +187,10 @@ if [ -n "$jj_dir" ]; then
   fail "there is no .jj anywhere in the wrapper" "found $jj_dir"
 fi
 
-# 2. main's worktree, made by wt, and only main's.
+# 2. main's worktree, made by plain git, and only main's. `git worktree add main
+#    main` is the whole create: no other tool makes a checkout for this flow.
 ran=$((ran + 1))
-worktrees=$(git -C "$tmp/w" worktree list --porcelain 2>/dev/null)
+worktrees=$(git -C "$tmp/w" --no-optional-locks worktree list --porcelain 2>/dev/null)
 if ! grep -Fxq "worktree $tmp/w/main" <<<"$worktrees"; then
   fail "main is a registered worktree at <wrapper>/main" "$worktrees"
 fi
@@ -197,6 +202,14 @@ ran=$((ran + 1))
 registrations=$(grep -c '^worktree ' <<<"$worktrees")
 if [ "$registrations" -ne 2 ]; then
   fail "the wrapper registers the bare repo and main, nothing else" "$worktrees"
+fi
+# main is a worktree of THIS bare repo, registered from the wrapper root: the
+# gitfile git writes names the wrapper's .git, which is what "created by plain
+# git" means to everything that reads the wrapper later.
+ran=$((ran + 1))
+main_gitfile=$(cat "$tmp/w/main/.git" 2>/dev/null)
+if [ "$main_gitfile" != "gitdir: $tmp/w/.git/worktrees/main" ]; then
+  fail "main is the wrapper's own worktree" "main/.git says: [$main_gitfile]"
 fi
 ran=$((ran + 1))
 if [ -e "$tmp/w/setup" ]; then
@@ -213,16 +226,17 @@ fi
 #    read with git because this is the second opinion from the other side.
 ran=$((ran + 1))
 seed_files=$(git -C "$remote" ls-tree -r --name-only main 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')
-for want in README.md .gitignore .worktreeinclude .config/wt.toml; do
+for want in README.md .gitignore; do
   ran=$((ran + 1))
   grep -Fq -- "$want " <<<"$seed_files" || {
     fail "the pushed seed commit carries $want" "remote main holds: [$seed_files]"
   }
 done
-# ... and NOTHING else: the seed is four files. A fifth would mean the wrapper
-# directory (main/, .beads/, the worktree registration) was committed with it.
+# ... and NOTHING else: the seed is two files. A third would mean a hook file
+# (which the flow does not seed) or the wrapper directory (main/, .beads/, the
+# worktree registration) was committed with it.
 ran=$((ran + 1))
-if [ "$seed_files" != '.config/wt.toml .gitignore .worktreeinclude README.md ' ]; then
+if [ "$seed_files" != '.gitignore README.md ' ]; then
   fail "the seed commit carries nothing but the seed" "remote main holds: [$seed_files]"
 fi
 # The ignore rules themselves: they are this commit's content, and a wrong
@@ -232,16 +246,9 @@ seed_gitignore=$(git -C "$remote" show main:.gitignore 2>/dev/null)
 if [ "$seed_gitignore" != $'.env\n.worktrees/\n.beads/' ]; then
   fail "the seed .gitignore is ginit's three entries" "[$seed_gitignore]"
 fi
-# .worktreeinclude is worktrunk's copy hook's include list, and it is GLOB form
-# (`.env*`), which is what `wt step copy-ignored --require-include` matches on.
-ran=$((ran + 1))
-seed_include=$(git -C "$remote" show main:.worktreeinclude 2>/dev/null)
-if [ "$seed_include" != '.env*' ]; then
-  fail "the seed .worktreeinclude is the glob form" "[$seed_include]"
-fi
 
 # 4. The seed commit is main's tip, main tracks it, and the wrapper's HEAD is
-#    main -- so the next `wt switch --create` has a base to branch from.
+#    main -- so the flow's next create has a base to branch from.
 ran=$((ran + 1))
 seed_tip=$(git -C "$remote" rev-parse main 2>/dev/null)
 main_head=$(git -C "$tmp/w/main" rev-parse HEAD 2>/dev/null)
@@ -254,35 +261,17 @@ if [ "$upstream" != 'origin/main' ]; then
   fail "main tracks origin/main" "upstream: [$upstream]"
 fi
 
-# 5. The hook config in the shape WORKTRUNK reads: a top-level [post-start] table.
-#    (The dojjo-era shape, [hooks.post-start], parses but runs nowhere.)
-wt_toml=$tmp/w/main/.config/wt.toml
+# 5. No hook file and no worktrunk state anywhere in the wrapper: the flow runs
+#    no setup of its own (a repo that needs preparation declares it in
+#    mise.toml), so ginit seeds none, and nothing made a checkout here.
 ran=$((ran + 1))
-if [ ! -f "$wt_toml" ]; then
-  fail "main carries the hook config" "no $wt_toml"
-else
-  ran=$((ran + 1))
-  grep -Fxq '[post-start]' "$wt_toml" ||
-    fail "the hook config uses the top-level [post-start] table" "$(cat "$wt_toml")"
-  ran=$((ran + 1))
-  if grep -Eq '^\[hooks\.' "$wt_toml"; then
-    fail "the hook config is not in the dojjo-era [hooks.*] form" "$(cat "$wt_toml")"
-  fi
-  ran=$((ran + 1))
-  grep -Fxq 'copy = "wt step copy-ignored --require-include"' "$wt_toml" ||
-    fail "the post-start hook copies the ignored files with worktrunk" "$(cat "$wt_toml")"
-  ran=$((ran + 1))
-  if grep -Fq 'jj ' "$wt_toml"; then
-    fail "the hook config has no jj row" "$(cat "$wt_toml")"
-  fi
+hook_files=$(find "$tmp/w" \( -name wt.toml -o -name .worktreeinclude \) -print 2>/dev/null)
+if [ -n "$hook_files" ]; then
+  fail "the wrapper carries no hook file" "$hook_files"
 fi
-# ... and worktrunk RAN it when it made main, which is why ginit lets `wt switch`
-# create the worktree instead of running `git worktree add` first. The hook is a
-# post-start one, so it is backgrounded: wait for the log worktrunk writes.
 ran=$((ran + 1))
-if ! hook_ran_since "$tmp/w/.git/wt/logs" "$tmp/marker" >/dev/null; then
-  fail "worktrunk ran the seeded post-start hook for main" \
-    "no post-start log under $tmp/w/.git/wt/logs"
+if [ -e "$tmp/w/.git/wt" ]; then
+  fail "nothing in the wrapper is worktrunk's" "$tmp/w/.git/wt exists"
 fi
 
 # 6. Beads at the WRAPPER root -- where bd's upward detection finds it from any
@@ -328,28 +317,23 @@ if [ "$(grep -c . "$BD_LOG")" -ne 3 ]; then
 fi
 
 # 8. The wrapper is one the flow can work in. This is the end-to-end assertion:
-#    a create through worktrunk lands at <wrapper>/feat-q, inherits main's hook
-#    config, and there is still no .jj afterwards.
-touch "$tmp/create-marker"
-( cd "$tmp/w/main" && wt -y switch --create feat/q --format=json ) \
+#    a checkout created the way the flow creates one -- plain `git worktree add
+#    -b` from main -- lands at <wrapper>/feat-q, carries no hook file, and there
+#    is still no .jj afterwards.
+( cd "$tmp/w/main" && git --no-optional-locks worktree add -b feat/q "$tmp/w/feat-q" main ) \
   </dev/null >"$tmp/create-out" 2>"$tmp/create-err"
 create_status=$?
 ran=$((ran + 1))
 if [ "$create_status" -ne 0 ]; then
-  fail "wt creates a worktree in the fresh wrapper" "exit $create_status: $(cat "$tmp/create-err")"
+  fail "git creates a worktree in the fresh wrapper" "exit $create_status: $(cat "$tmp/create-err")"
 fi
 ran=$((ran + 1))
 if [ ! -d "$tmp/w/feat-q" ]; then
   fail "the created worktree is at <wrapper>/feat-q" "no $tmp/w/feat-q"
 fi
 ran=$((ran + 1))
-if [ ! -f "$tmp/w/feat-q/.config/wt.toml" ]; then
-  fail "the created worktree inherited main's hook config" "no $tmp/w/feat-q/.config/wt.toml"
-fi
-ran=$((ran + 1))
-if ! hook_ran_since "$tmp/w/.git/wt/logs" "$tmp/create-marker" >/dev/null; then
-  fail "the created worktree ran the inherited post-start hook" \
-    "no post-start log under $tmp/w/.git/wt/logs"
+if [ -e "$tmp/w/feat-q/.config/wt.toml" ] || [ -e "$tmp/w/feat-q/.worktreeinclude" ]; then
+  fail "the created worktree carries no hook file" "$(ls -a "$tmp/w/feat-q")"
 fi
 ran=$((ran + 1))
 jj_dir=$(find "$tmp/w" -maxdepth 3 -name .jj -print -quit 2>/dev/null)
@@ -410,8 +394,11 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
   fi
   real_remote=$tmp/real-remote.git
   git init -q --bare -b main "$real_remote" || exit 1
-  without_shim=${PATH#"$shim:"}
-  PATH=$without_shim run_ginit "$tmp" rw "$real_remote"
+  # the real bd, not the stand-in -- but the guard against worktrunk stays
+  realbin=$tmp/realbin
+  mkdir -p "$realbin"
+  cp "$guards/wt" "$realbin/wt"
+  PATH=$realbin:$base_path run_ginit "$tmp" rw "$real_remote"
   ran=$((ran + 1))
   if [ "$status" -ne 0 ]; then
     fail "ginit exits 0 against the real bd" "exit $status: $(cat "$tmp/err")"
@@ -421,11 +408,11 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
     fail "the real bd put its db at the wrapper root" "no $tmp/rw/.beads/embeddeddolt"
   fi
   ran=$((ran + 1))
-  if ! ( cd "$tmp/rw/main" && PATH="$without_shim" bd list >/dev/null 2>&1 ); then
-    fail "bd answers from inside main" "$( cd "$tmp/rw/main" && PATH="$without_shim" bd list 2>&1 | head -3 )"
+  if ! ( cd "$tmp/rw/main" && PATH="$realbin:$base_path" bd list >/dev/null 2>&1 ); then
+    fail "bd answers from inside main" "$( cd "$tmp/rw/main" && PATH="$realbin:$base_path" bd list 2>&1 | head -3 )"
   fi
   ran=$((ran + 1))
-  dolt_remotes=$( cd "$tmp/rw" && PATH="$without_shim" bd dolt remote list 2>/dev/null )
+  dolt_remotes=$( cd "$tmp/rw" && PATH="$realbin:$base_path" bd dolt remote list 2>/dev/null )
   if ! grep -Fq "$real_remote" <<<"$dolt_remotes"; then
     fail "the db's dolt remote is the git remote" "[$dolt_remotes]"
   fi
