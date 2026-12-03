@@ -246,6 +246,16 @@ do
   contains("the refusal names the branch that was asked for", detached_why, "feat/y")
   contains("the refusal names the directory", detached_why, "directory feat-y")
 
+  -- ... and the main checkout itself is not beside itself either: a jj wrapper
+  -- lists its main workspace as a detached record, so that is the shape here.
+  local at_main, at_main_why = M.worktree_name("main",
+    { { name = "main", dir = "main", primary = true } })
+  eq("the main checkout's own directory is refused", at_main, nil)
+  contains("the refusal says it is the main checkout", at_main_why,
+    "is the main checkout itself")
+  eq("the refusal does not call the main checkout its own sibling",
+    (at_main_why or ""):find("beside the main checkout", 1, true), nil)
+
   -- The same branch, already checked out: no second checkout of it. The name and
   -- the directory can differ -- this workspace's own branch lives in main -- so
   -- the directory the refusal names has to be the real one, and the remedy is the

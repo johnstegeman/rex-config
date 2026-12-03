@@ -464,8 +464,8 @@ end
 -- beside its main checkout, as records of the form
 --
 --   { name = <the branch, or the directory when nothing names a branch there>,
---     dir = <the directory it really lives in>, is_branch = <true for a branch> },
---     primary = <true for the checkout main itself> }
+--     dir = <the directory it really lives in>, is_branch = <true for a branch>,
+--     primary = <true when it is the main checkout itself> }
 --
 -- Two things are refused, and they are different things. A name is already
 -- checked out when it is a branch that lives beside this checkout: the person
@@ -502,6 +502,12 @@ function M.worktree_name(name, taken)
         return nil, other .. " already has the checkout directory " .. dir
           .. " beside the main checkout, and " .. tostring(name) .. " would be that"
           .. " same directory, " .. remedy
+      end
+      -- The main checkout is not beside itself: a jj workspace listed as main is
+      -- the primary, and its own directory is no sibling of it.
+      if used.primary == true then
+        return nil, "the directory " .. dir .. " is the main checkout itself, and it is"
+          .. " already a checkout; " .. remedy
       end
       return nil, "the directory " .. dir .. " beside the main checkout is already a"
         .. " checkout, " .. remedy
@@ -842,6 +848,7 @@ fi
 #
 # `set` is the remedy for a bookmark that exists, and it only moves forward: when
 # that bookmark is AHEAD of the new workspace's `@` -- the branch was made
+# somewhere else and has moved since -- a plain `set` refuses as well, and jj's
 # own hint then names `--allow-backwards`. The printed remedy stays the plain
 # `set` on purpose: the line a person reads has to be the command that works in
 # the case this step really meets, and the one that needs `--allow-backwards` is
