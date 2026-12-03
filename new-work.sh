@@ -31,8 +31,8 @@ commands:
 --bd-json and --base-refs read saved tool output instead of asking the tools,
 which is how the tests and dry runs work: --bd-json stands in for bd and
 --base-refs for the one bases reads -- for-each-ref records in a git project,
-`jj bookmark list -T 'json(self)'` output in a jj one -- so a run given both
-never touches --main at all.
+`jj bookmark list --all-remotes -T 'json(self)'` output in a jj one -- so a run
+given both never touches --main at all.
 
 The base question opens on the one --base names, or the one this clone would be
 created from: in a git project origin/HEAD's target, then origin/main,
@@ -186,6 +186,11 @@ cmd_branch_default() {
 # The remote jj calls "git" is the repository behind a colocated checkout.
 # Nothing can be fetched from it (jj itself refuses), so a bookmark that is only
 # on it is a local bookmark and carries no remote.
+#
+# A record whose target holds no commit -- a bookmark deleted here, or deleted
+# on the remote -- resolves to nothing, so it is no base and gets no record. And
+# a record that carries no name is not a bookmark at all: exit 3 says so, since
+# a fixture that is not what jj prints must not read as a project with none.
 jj_base_records() {
   awk '
     # One string field of one JSON object, empty when the object has no such
@@ -202,19 +207,35 @@ jj_base_records() {
       gsub(/\\"/, "\"", s)
       return s
     }
+    # A bookmark with nothing to start from: jj prints a commit id per target,
+    # and a deleted bookmark prints null instead, so the target list is asked
+    # for a quoted commit id rather than for the quotes around the field name.
+    function resolvable(obj,   re, list, at) {
+      re = "\"target\":\\[[^]]*\\]"
+      if (!match(obj, re)) return 1
+      list = substr(obj, RSTART, RLENGTH)
+      at = index(list, "[")
+      return index(substr(list, at), "\"") > 0
+    }
     {
       rest = $0
       while (match(rest, /\{[^{}]*\}/)) {
         obj = substr(rest, RSTART, RLENGTH)
         rest = substr(rest, RSTART + RLENGTH)
+        seen++
         name = field(obj, "name")
         if (name == "") continue
+        named++
+        if (!resolvable(obj)) continue
         remote = field(obj, "remote")
         if (remote == "" || remote == "git")
           printf "refs/heads/%s\t\n", name
         else
           printf "refs/remotes/%s/%s\t\n", remote, name
       }
+    }
+    END {
+      if (seen > named) exit 3
     }
   '
 }
@@ -240,7 +261,8 @@ base_ref_records() {
       *) tr '\0' '\t' <"$fixture" ;;
     esac
   elif [ "$vcs" = jj ]; then
-    ( cd "$main" && jj bookmark list --all-remotes -T 'json(self)' ) | jj_base_records
+    ( cd "$main" &&
+        jj bookmark list --all-remotes -T 'json(self)' ) | jj_base_records
   else
     ( cd "$main" && git --no-optional-locks for-each-ref \
         --format='%(refname)%00%(symref)' refs/remotes refs/heads ) | tr '\0' '\t'
@@ -256,21 +278,36 @@ base_ref_records() {
 #
 # A git project's cycle is short -- the branch this clone says it is a clone
 # of, then @, then main and master -- because a clone holds far more refs than
-# a question should offer. A jj project's rows are its bookmarks, each under the
-# name jj takes (no remote prefix), because bookmarks are the whole vocabulary
-# jj offers and every one is a name a new branch can start from.
+# a question should offer. A jj project's rows are its bookmarks, under the name
+# jj takes: a bookmark this checkout has is its bare name, while one that is
+# only on a remote is name@remote, because the bare name is a revision jj
+# refuses to resolve and the remote form is the one jj's own hint names.
+# Bookmark names cannot hold an @, so the two forms cannot be confused.
 #
 # LABEL is the command a failure is reported under, so a person reading the one
 # line they get back knows which verb they ran.
 base_chain() {
   local main=$1 fixture=$2 base=$3 vcs=$4 label=${5:-bases}
-  local records
+  local records status
 
-  if ! records=$(base_ref_records "$main" "$fixture" "$vcs"); then
-    die "$label: could not read the refs of ${fixture:-$main}"
-  fi
+  status=0
+  records=$(base_ref_records "$main" "$fixture" "$vcs") || status=$?
+  case $status in
+    0) ;;
+    # 3 is jj_base_records saying it read a record it could not understand, so
+    # the fixture is wrong rather than the project empty; that says which.
+    3) die "$label: could not read a bookmark record" ;;
+    *) die "$label: could not read the refs of ${fixture:-$main}" ;;
+  esac
 
   printf '%s\n' "$records" | awk -F'\t' -v base="$base" -v vcs="$vcs" '
+    # The name a jj row speaks. A bookmark this checkout has is its bare name;
+    # one that is only on a remote is name@remote, because jj refuses the bare
+    # name and its own hint for it is the remote form.
+    function jj_ref(name, remote) {
+      if ((name in jj_local) || remote == "") return name
+      return name "@" remote
+    }
     {
       # An empty line is what an empty record list prints, not a ref.
       if ($1 == "") next
@@ -289,6 +326,7 @@ base_chain() {
         } else {
           bare = $1
           sub(/^refs\/heads\//, "", bare)
+          jj_local[bare] = 1
         }
         if (bare == "") next
         if (!(bare in jj_seen)) {
@@ -309,31 +347,38 @@ base_chain() {
 
     END {
       if (vcs == "jj") {
-        # The answer the screen opens on. --base names it outright; otherwise
+        # The answer the screen opens on. --base names it outright, and a
+        # refname given whole also names the remote it was read from; otherwise
         # it is the branch this clone follows, which jj records no origin/HEAD
         # for, so its name is main and then master. A checkout with no bookmark
         # at all still has a commit to start from.
+        given = ""
         if (base != "") {
-          open = base
-          sub(/^refs\/heads\//, "", open)
-          if (open ~ /^refs\/remotes\//) {
-            sub(/^refs\/remotes\//, "", open)
-            cut = index(open, "/")
-            if (cut > 1) open = substr(open, cut + 1)
+          open_name = base
+          sub(/^refs\/heads\//, "", open_name)
+          if (open_name ~ /^refs\/remotes\//) {
+            sub(/^refs\/remotes\//, "", open_name)
+            cut = index(open_name, "/")
+            if (cut > 1) {
+              given = substr(open_name, 1, cut - 1)
+              open_name = substr(open_name, cut + 1)
+            }
           }
         } else if ("main" in jj_seen) {
-          open = "main"
+          open_name = "main"
         } else if ("master" in jj_seen) {
-          open = "master"
+          open_name = "master"
         } else if (jj_n > 0) {
-          open = jj_order[1]
+          open_name = jj_order[1]
         } else {
-          open = "@"
+          open_name = "@"
         }
-        printf "%s\t%s\n", open, ((open in jj_remote) ? jj_remote[open] : "")
+        open_remote = (given != "") ? given : ((open_name in jj_remote) ? jj_remote[open_name] : "")
+        printf "%s\t%s\n", jj_ref(open_name, open_remote), open_remote
         for (i = 1; i <= jj_n; i++) {
-          if (jj_order[i] == open) continue
-          printf "%s\t%s\n", jj_order[i], ((jj_order[i] in jj_remote) ? jj_remote[jj_order[i]] : "")
+          if (jj_order[i] == open_name) continue
+          row_remote = (jj_order[i] in jj_remote) ? jj_remote[jj_order[i]] : ""
+          printf "%s\t%s\n", jj_ref(jj_order[i], row_remote), row_remote
         }
         exit
       }

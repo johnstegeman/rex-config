@@ -254,6 +254,35 @@ bases_no_empty_ref 'the jj bookmarks have no default row either' \
 # fetched from, so a bookmark that is only on it is a local bookmark. The two
 # records are on one line because jj prints one JSON object after another with
 # nothing between them.
+
+# A bookmark that only exists on a remote -- a colleague's branch this clone has
+# fetched -- has no bare name jj resolves: `-r feat/colleague` is refused and
+# the hint jj prints is the remote form, so that is the name the row carries.
+printf '%s\n' \
+  '{"name":"feat/colleague","remote":"origin","target":["8ecb173355c4e1dd70ed266dd033fd0e3a50debb"]}' \
+  '{"name":"main","target":["8ecb173355c4e1dd70ed266dd033fd0e3a50debb"]}' \
+  >"$tmp/jj-remote-only.json"
+run_bases 'a bookmark that is only on a remote carries its remote in its name' \
+  $'main\t\nfeat/colleague@origin\torigin' \
+  --vcs jj --base-refs "$tmp/jj-remote-only.json"
+run_bases 'a jj --base names a remote-only bookmark as jj does' \
+  $'feat/colleague@origin\torigin\nmain\t' \
+  --vcs jj --base-refs "$tmp/jj-remote-only.json" --base feat/colleague
+run_bases 'a full refname --base keeps the remote form for a bookmark that is not local' \
+  $'feat/colleague@origin\torigin\nmain\t' \
+  --vcs jj --base-refs "$tmp/jj-remote-only.json" \
+  --base refs/remotes/origin/feat/colleague
+
+# jj keeps a locally deleted bookmark as a record with no target, and that name
+# resolves to nothing, so the row is the remote one.
+printf '%s\n' \
+  '{"name":"feat/pushed","target":[null]}' \
+  '{"name":"feat/pushed","remote":"origin","target":["4d7ac2ed680861f071f2c4eda050c819ca5578c8"],"tracking_target":[null]}' \
+  '{"name":"main","target":["4d7ac2ed680861f071f2c4eda050c819ca5578c8"]}' \
+  >"$tmp/jj-deleted-local.json"
+run_bases 'a bookmark deleted locally is offered under its remote name' \
+  $'main\t\nfeat/pushed@origin\torigin' \
+  --vcs jj --base-refs "$tmp/jj-deleted-local.json"
 printf '%s' '{"name":"main","target":["6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e"]}{"name":"main","remote":"git","target":["6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e"],"tracking_target":["6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e"]}' \
   >"$tmp/jj-git-remote.json"
 run_bases 'the git remote jj reports is no remote to fetch' \
@@ -316,6 +345,14 @@ bases_dies 'an unreadable --base-refs' \
   --base-refs "$tmp/no-such-refs" --vcs git
 bases_dies 'a --main that is not there' \
   "bases: no such directory: $tmp/nowhere" --main "$tmp/nowhere" --vcs git
+
+# A record with no name is not a bookmark. jj never prints one, but a
+# hand-written fixture that is not what jj prints must be loud rather than read
+# as a project with no bookmarks at all.
+printf '%s\n' '{"target":["4d7ac2ed680861f071f2c4eda050c819ca5578c8"]}' \
+  >"$tmp/jj-mangled.json"
+bases_dies 'a bookmark record with no name' \
+  'bases: could not read a bookmark record' --vcs jj --base-refs "$tmp/jj-mangled.json"
 bases_refuses 'neither --main nor --base-refs' \
   'bases: need --main DIR (or --base-refs FILE)' --vcs git
 bases_refuses 'no --vcs' 'bases: need --vcs git or jj' \
@@ -335,6 +372,8 @@ if tail -n +2 "$tmp/err" | grep -q -- '--no-base'; then
   fail 'bases: the usage no longer offers --no-base' "usage: $(cat "$tmp/err")"
 elif ! grep -q -- '--vcs git|jj' "$tmp/err"; then
   fail 'bases: the usage names --vcs' "usage: $(cat "$tmp/err")"
+elif ! grep -q -- 'jj bookmark list --all-remotes' "$tmp/err"; then
+  fail 'bases: the usage names the jj lookup' "usage: $(cat "$tmp/err")"
 fi
 
 # Reading the refs out of a real repository: --main with no fixture. Its one
@@ -368,6 +407,31 @@ if [ "$status" -ne 0 ]; then
   fail 'bases from a jj repository' "exit $status: $(cat "$tmp/err")"
 elif ! diff -u "$tmp/jj.expected" "$tmp/out"; then
   fail 'bases from a jj repository' 'output differs from the bookmarks'
+fi
+
+# ... and the same for a bookmark that is on the remote and no longer local: the
+# name it is offered under is the one form jj resolves, name@remote.
+ran=$((ran + 1))
+git init -q --bare "$tmp/jj-origin.git" &&
+  git init -q -b main "$tmp/jj-remote-repo" &&
+  git -C "$tmp/jj-remote-repo" -c user.email=t@example.com -c user.name=t \
+    commit -q --allow-empty -m init &&
+  ( cd "$tmp/jj-remote-repo" && jj git init --colocate >/dev/null 2>&1 &&
+    git remote add origin "$tmp/jj-origin.git" && git push -q origin main &&
+    jj git fetch >/dev/null 2>&1 &&
+    jj bookmark create feat/pushed -r main >/dev/null 2>&1 &&
+    jj git push -b feat/pushed >/dev/null 2>&1 &&
+    jj bookmark delete feat/pushed >/dev/null 2>&1 &&
+    jj git fetch >/dev/null 2>&1 )
+printf 'main\torigin\nfeat/pushed@origin\torigin\n' >"$tmp/jj-remote.expected"
+./new-work.sh bases --main "$tmp/jj-remote-repo" --vcs jj >"$tmp/out" 2>"$tmp/err"
+status=$?
+if [ "$status" -ne 0 ]; then
+  fail 'bases from a jj repository with a remote-only bookmark' \
+    "exit $status: $(cat "$tmp/err")"
+elif ! diff -u "$tmp/jj-remote.expected" "$tmp/out"; then
+  fail 'bases from a jj repository with a remote-only bookmark' \
+    'output differs from the bookmarks'
 fi
 
 if [ "$fails" -ne 0 ]; then
