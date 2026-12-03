@@ -68,6 +68,18 @@ eq("parse: a bare primary is flagged",
 eq("parse: a working tree is not bare",
   M.parse_worktrees("worktree /w/repo/main\nHEAD abc\n")[1].bare, false)
 
+-- git prints LF wherever this flow runs, but a listing that went through an
+-- editor or a wrapper that rewrote line endings arrives with CRLF, and a path
+-- with a stray carriage return in it names no directory.
+local crlf = M.parse_worktrees("worktree /w/repo\r\nbare\r\n\r\nworktree /w/repo/main\r\n")
+eq("parse: a carriage return is not part of a path", crlf[1].path, "/w/repo")
+eq("parse: a bare record survives CRLF", crlf[1].bare, true)
+eq("parse: a CRLF listing is still two records", #crlf, 2)
+
+-- The parser terminates the text it was handed, so a listing that stops mid
+-- record still yields that record instead of dropping the newest worktree.
+eq("parse: a last record without a newline is still a record", #M.parse_worktrees("worktree /w/repo"), 1)
+
 -- The wrapper layout: a bare primary holding nothing but .git, the worktrees
 -- beside a checkout named main. The primary is the first record, so the base is
 -- /w/repo and not the /w/repo/main a name would suggest.
@@ -75,6 +87,12 @@ local wrapper = { { path = "/w/repo", bare = true }, { path = "/w/repo/feat-826"
 eq("base: the primary checkout, not <root>/main", M.base_dir(wrapper, "/w/repo/feat-826"), "/w/repo")
 eq("main: a bare base maps to <base>/main", M.main_dir(wrapper, "/w/repo"), "/w/repo/main")
 eq("workspace: sibling of the main checkout", M.workspace_dir("/w/repo/main", "feat/x"), "/w/repo/feat-x")
+
+-- A main with no directory to sit beside names no new directory at all: a
+-- made-up "../<name>" would hand the create step a path nobody chose.
+eq("workspace: an empty main names no directory", M.workspace_dir("", "feat/x"), nil)
+eq("workspace: a trailing slash names no parent", M.workspace_dir("/w/foo/", "feat/x"), nil)
+eq("workspace: no main at all names no directory", M.workspace_dir(nil, "feat/x"), nil)
 
 -- A wrapper whose primary checkout is the wrapper itself -- the colocated
 -- wrapper jinit builds, with jj's default workspace at the root and main as a
@@ -101,6 +119,20 @@ eq("base: a linked worktree is based on the primary", M.base_dir(linked, "/w/rep
 eq("state: git only", M.vcs_state({ code = 1 }, { code = 0, stdout = "/w/foo\n" }), { vcs = "git", root = "/w/foo" })
 eq("state: colocated jj", M.vcs_state({ code = 0, stdout = "/w/foo\n" }, { code = 0, stdout = "/w/foo\n" }), { vcs = "jj", root = "/w/foo" })
 eq("state: non-colocated jj is jj", M.vcs_state({ code = 0, stdout = "/w/foo\n" }, { code = 128 }), { vcs = "jj", root = "/w/foo" })
+
+-- A jj that answers 0 and prints no root still owns the directory: falling
+-- through to git's answer here would send a git verb at a jj checkout.
+local silent, silent_why = M.vcs_state({ code = 0 }, { code = 0, stdout = "/w/foo\n" })
+eq("state: a jj that names no root is not git", silent, nil)
+eq("state: a silent jj says why", type(silent_why), "string")
+
+-- 124 is a probe that timed out, and no version of jj fixes that: the remedy
+-- is a shorter answer, not an upgrade, so this message names neither a floor.
+local timed_out, timeout_why = M.vcs_state({ code = 124 }, { code = 0, stdout = "/w/foo\n" })
+eq("state: a hung probe is not a no", timed_out, nil)
+eq("state: a hung probe says it timed out", (timeout_why or ""):find("timed out", 1, true) ~= nil, true)
+eq("state: a hung probe prescribes no upgrade", (timeout_why or ""):find("0.47", 1, true), nil)
+
 local none, why = M.vcs_state({ code = 1 }, { code = 128 })
 eq("state: no checkout is nil", none, nil)
 eq("state: no checkout says why", type(why), "string")
@@ -111,6 +143,10 @@ eq("state: no checkout says why", type(why), "string")
 local refused, refusal = M.vcs_state({ code = 127 }, { code = 0, stdout = "/w/foo\n" })
 eq("state: a probe that never ran is not a no", refused, nil)
 eq("state: the refusal names the floor", (refusal or ""):find("0.47", 1, true) ~= nil, true)
+
+-- A refusal that says why but not what to do leaves the reader where the
+-- refusal found them, so the no-checkout answer carries the remedy too.
+eq("state: no checkout says what to do", (select(2, M.vcs_state({ code = 1 }, { code = 128 })) or ""):find("Start", 1, true) ~= nil, true)
 
 if fails > 0 then os.exit(1) end
 print("ok " .. count .. " assertions")

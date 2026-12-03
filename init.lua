@@ -58,7 +58,8 @@ function M.parse_worktrees(text)
   local worktrees = {}
   local current
   local listing = tostring(text or "") .. "\n"
-  for line in listing:gmatch("([^\n]*)\n") do
+  for raw in listing:gmatch("([^\n]*)\n") do
+    local line = raw:gsub("\r$", "")
     local path = line:match("^worktree (.*)$")
     if path ~= nil then
       current = { path = path, bare = false }
@@ -92,20 +93,26 @@ local function probe_root(result)
   return line
 end
 
--- The message for a probe that never ran, or nil when it did: 127 is a
+-- The message for a probe that did not answer, or nil when it did: 127 is a
 -- program that is not installed and 124 is one that hung. Neither is a VCS
 -- saying this is not its checkout, and reading it as one would let a missing
 -- jj look like a plain git repository and send the flow off to mutate the
 -- wrong thing.
+--
+-- The two get different remedies on purpose: a program that is not there is
+-- met by installing one, and no version of it makes a probe that hung answer.
 local function probe_refusal(binary, result, floor)
   if type(result) ~= "table" then
     return nil
   end
-  if result.code ~= 127 and result.code ~= 124 then
+  if result.code == 124 then
+    return binary .. " did not answer (exit 124); the probe timed out"
+  end
+  if result.code ~= 127 then
     return nil
   end
-  return binary .. " did not run (exit " .. tostring(result.code) .. "); " .. binary
-    .. " " .. floor .. " or newer is required"
+  return binary .. " did not run (exit 127); " .. binary .. " " .. floor
+    .. " or newer is required"
 end
 
 -- Which VCS owns the directory the two probes were run in: the probe results
@@ -116,7 +123,14 @@ end
 function M.vcs_state(jj, git)
   local jj_root = probe_root(jj)
   local git_root = probe_root(git)
-  if jj_root ~= nil then
+  -- jj answered: the directory is a jj workspace whatever git made of it. A
+  -- jj that answers 0 and prints no root is still not a plain git checkout,
+  -- so that is a refusal rather than a fall-through.
+  if type(jj) == "table" and jj.code == 0 then
+    if jj_root == nil then
+      return nil, "jj answered but named no workspace root, so this directory's VCS"
+        .. " cannot be decided; check that jj " .. JJ_FLOOR .. " or newer is installed"
+    end
     return { vcs = "jj", root = jj_root }
   end
   local refusal = probe_refusal("jj", jj, JJ_FLOOR)
@@ -131,7 +145,8 @@ function M.vcs_state(jj, git)
     return nil, refusal
   end
   return nil, "this directory is neither a git worktree nor a jj workspace: neither probe"
-    .. " named a checked-out root"
+    .. " named a checked-out root. Start the flow from inside a git worktree or a jj"
+    .. " workspace."
 end
 
 -- The directory the repository's worktrees hang off. git prints the primary
@@ -166,8 +181,15 @@ end
 -- worktree created at <main>/../<name> is a sibling of the one a person works
 -- in. The name is a branch, so it becomes a directory by the same rule every
 -- other name in this flow does.
+--
+-- Nil when `main` is no directory this can sit beside -- empty, not there, or
+-- with a trailing slash -- because a made-up path would hand the create step a
+-- directory nobody chose, and the caller has a question to ask instead.
 function M.workspace_dir(main, name)
-  local parent = tostring(main or ""):match("^(.*)/[^/]+$") or ".."
+  local parent = tostring(main or ""):match("^(.*)/[^/]+$")
+  if parent == nil then
+    return nil
+  end
   return parent .. "/" .. M.sanitize_branch(name)
 end
 
