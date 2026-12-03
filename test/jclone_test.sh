@@ -344,7 +344,10 @@ fi
 
 # 2. Both workspaces, where this layout puts them: `default` at the wrapper root
 #    (the reversal -- the archived shape parked it on root()) and `main` beside
-#    it. main's own .git is a gitfile naming the wrapper's repository.
+#    it. main's own .git is a gitfile naming the wrapper's repository. The
+#    archived plan's own assertions are dropped with the shape it asserted:
+#    there is no `jws` to run, so nothing asserts its calls, and no hook
+#    configuration is written, so nothing asserts one.
 ran=$((ran + 1))
 spaces=$(ws_list "$tmp/w")
 if ! grep -Fxq "$(printf 'default\t%s' "$tmp/w")" <<<"$spaces"; then

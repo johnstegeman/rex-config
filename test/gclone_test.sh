@@ -219,7 +219,7 @@ elif [ "$(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&
   fail "the wrapper's .git is bare" "git says: $(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)"
 fi
 ran=$((ran + 1))
-origin=$(git -C "$tmp/w" config --get remote.origin.url 2>/dev/null)
+origin=$(git -C "$tmp/w" --no-optional-locks config --get remote.origin.url 2>/dev/null)
 if [ "$origin" != "$remote" ]; then
   fail "the wrapper's origin is the remote" "origin: [$origin]"
 fi
@@ -389,10 +389,13 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
     ran=$((ran + 1))
     fail "the real fixture remote carries refs/dolt/data" "bd could not build or push the seed database"
   }
-  # the real bd, not the stand-in -- but the rex stand-in stays
+  # the real bd, not the stand-in -- but the rex stand-in stays, and so does the
+  # guard against the old worktree tool: a recipe that reached for it would be
+  # caught in this pass too, not only in the default one
   realbin=$tmp/realbin
   mkdir -p "$realbin"
   cp "$shim/rex" "$realbin/rex"
+  cp "$guards/wt" "$realbin/wt"
   PATH=$realbin:$base_path run_gclone "$tmp" "$real_remote" rw
   ran=$((ran + 1))
   if [ "$status" -ne 0 ]; then
@@ -404,7 +407,7 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
     fail "the issue from the remote is in the recovered database" "bd list says: [$recovered]"
   fi
   ran=$((ran + 1))
-  if [ -z "$(git -C "$real_remote" for-each-ref --format='%(refname)' refs/dolt/data 2>/dev/null)" ]; then
+  if [ -z "$(git -C "$real_remote" --no-optional-locks for-each-ref --format='%(refname)' refs/dolt/data 2>/dev/null)" ]; then
     fail "the fixture remote still holds refs/dolt/data" "no refs/dolt/data on $real_remote"
   fi
   ran=$((ran + 1))

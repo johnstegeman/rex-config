@@ -72,7 +72,7 @@ function ginit --description "Initialize a new beads repo wrapper from an empty 
   or return 1
   builtin cd setup
   printf '# %s\n' $name >README.md
-  printf '%s\n' .env .worktrees/ .beads/ >.gitignore
+  printf '%s\n' .env .beads/ >.gitignore
   git add -A
   git commit -qm "seed: README and gitignore"
   or return 1

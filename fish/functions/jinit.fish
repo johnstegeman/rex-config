@@ -86,8 +86,12 @@ function jinit --description "Initialize a new jj wrapper from an empty remote: 
 
   # 2. the seed commit. `jj describe` is what snaps the files up and names the
   #    commit in one step, and the bookmark is what the remote receives as main.
+  #    Each write is guarded: a redirection that fails would leave `jj describe`
+  #    naming a seed commit with nothing in it, and the recipe carrying on.
   printf '# %s\n' $name >README.md
+  or return 1
   printf '%s\n' .env .beads/ >.gitignore
+  or return 1
   jj describe -m "seed: README and gitignore"
   or return 1
   jj bookmark create main -r @

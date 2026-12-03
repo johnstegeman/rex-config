@@ -246,7 +246,7 @@ elif [ "$(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&
   fail "the wrapper's .git is bare" "git says: $(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)"
 fi
 ran=$((ran + 1))
-origin=$(git -C "$tmp/w" config --get remote.origin.url 2>/dev/null)
+origin=$(git -C "$tmp/w" --no-optional-locks config --get remote.origin.url 2>/dev/null)
 if [ "$origin" != "$remote" ]; then
   fail "the wrapper's origin is the remote" "origin: [$origin]"
 fi
@@ -312,8 +312,10 @@ fi
 # .gitignore means an ignored file (.env, a db) walks into a later commit.
 ran=$((ran + 1))
 seed_gitignore=$(git -C "$remote" --no-optional-locks show main:.gitignore 2>/dev/null)
-if [ "$seed_gitignore" != $'.env\n.worktrees/\n.beads/' ]; then
-  fail "the seed .gitignore is ginit's three entries" "[$seed_gitignore]"
+# .worktrees/ was the old tool's convention and nothing creates it: the checkouts
+# this layout has are the directories beside main, which the flow makes by path.
+if [ "$seed_gitignore" != $'.env\n.beads/' ]; then
+  fail "the seed .gitignore is ginit's two entries" "[$seed_gitignore]"
 fi
 
 # 4. The seed commit is main's tip, main tracks it, and the wrapper's HEAD is
@@ -506,9 +508,9 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
     fail "the db's dolt remote is the git remote" "[$dolt_remotes]"
   fi
   ran=$((ran + 1))
-  if [ -z "$(git -C "$real_remote" for-each-ref --format='%(refname)' refs/dolt/data 2>/dev/null)" ]; then
+  if [ -z "$(git -C "$real_remote" --no-optional-locks for-each-ref --format='%(refname)' refs/dolt/data 2>/dev/null)" ]; then
     fail "the beads history reached the remote" \
-      "$(git -C "$real_remote" for-each-ref --format='%(refname)')"
+      "$(git -C "$real_remote" --no-optional-locks for-each-ref --format='%(refname)')"
   fi
   ran=$((ran + 1))
   rw_jj=$(find "$tmp/rw" -maxdepth 3 -name .jj -print -quit 2>/dev/null)
