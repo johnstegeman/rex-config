@@ -557,7 +557,7 @@ stub.exec_replies[GIT_TOPLEVEL] = { ok = false, code = 127, stdout = "",
   stderr = "sh: git: command not found\n" }
 eq("a git that did not run is a refusal naming its floor",
   select(2, M.project_for("/x/pmm-iris/main")),
-  "git did not run (exit 127); git 2.28 or newer is required")
+  "git did not run (exit 127); git 2.31 or newer is required")
 
 -- A jj workspace whose git did not run is not converted on that git's behalf: the
 -- conversion is a change, and a git that never saw the checkout said nothing

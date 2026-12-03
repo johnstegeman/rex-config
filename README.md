@@ -202,12 +202,17 @@ looked up through your shell):
   `jj workspace add --colocate`. A jj that is not installed is a loud error
   naming this floor, rather than a directory read as a plain git
   repository.
-- **git 2.28 or newer**, for a git project and for the recipes below: that is
-  the oldest git the flow's own commands run on (`worktree list --porcelain`,
-  `worktree add -b`, `rev-parse --verify`). One recipe asks for more: `ginit`
-  seeds its first commit with `git worktree add --orphan`, which arrived in
-  **git 2.42** — so a machine on 2.30 can run the flow and every recipe but
-  `ginit`, and `ginit` is the one thing that says so.
+- **git 2.31 or newer**, for a git project and for the recipes below. The floor
+  is one word: the flow asks git for the project's common directory in its
+  absolute form, `rev-parse --path-format=absolute --git-common-dir`, and
+  `--path-format` arrived in 2.31. Every other git command here (`worktree list
+  --porcelain`, `worktree add -b`, `rev-parse --verify`, `check-ref-format`)
+  runs on older gits. The vendored `test/fixtures/CONTRACT.md` still says 2.28:
+  that file is pi-rex's contract, not this flow's, and 2.31 is the extra
+  requirement this flow's own read puts on top of it. One recipe asks for more
+  still: `ginit` seeds its first commit with `git worktree add --orphan`, which
+  arrived in **git 2.42** — so a machine on 2.31 runs the flow and every recipe
+  but `ginit`, and `ginit` is the one thing that says so.
 - **bd**, for `bd ready` and for claiming the picked bead.
 - **your agent** — default `pi`; anything that takes a prompt argument works.
 - **jq**, only where the bead rows are parsed: `new-work.sh beads` reads

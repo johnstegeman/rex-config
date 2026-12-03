@@ -234,7 +234,7 @@ Three things in the jj column are deliberate and must not be read as drift from 
 | worktree question (~1373) | blank = worktrunk's `worktree-path` template | blank = the sanitized branch; the absolute sibling of the main checkout is always passed |
 | `init.lua` `branch_problem` (~925) | `git check-ref-format --branch` | argv gains `--no-optional-locks`; the validation itself is unchanged — verified in a colocated jj checkout |
 | `new-work.sh` bases (~178–260) | `git for-each-ref` + `origin/HEAD`; a `base = false` row meaning "worktrunk's default" | git: unchanged minus that row; jj: `jj bookmark list --all-remotes -T 'json(self)'` |
-| preflight / requirements | `wt` ≥ 0.82, `jq`, `bd`, agent | `jj` ≥ 0.47 for a jj project, git ≥ 2.28, `bd`, agent; `jq` only for bead rows |
+| preflight / requirements | `wt` ≥ 0.82, `jq`, `bd`, agent | `jj` ≥ 0.47 for a jj project, git ≥ 2.31 (`rev-parse --path-format`), `bd`, agent; `jq` only for bead rows |
 | tab UI labels and messages | "worktrunk's default", `wt switch … failed` | what the flow does: "starts from <ref>", "could not create the workspace…" |
 | `gclone.fish`, `ginit.fish` | `git clone --bare`/`git init --bare`, seed `.config/wt.toml` + `.worktreeinclude`, `wt -y switch main` | move into this repo; `git worktree add main main`; seeds no hook file and no `.worktreeinclude` |
 | `jinit.fish`, `jclone.fish` | do not exist | written from the archived tests and spec in `docs/archive/jj-era/` (the functions themselves were never in `8cf9eb3`): colocated wrapper with `default` at the wrapper root and `main` as a sibling workspace, no dojjo, no `jws` |

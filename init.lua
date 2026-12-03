@@ -85,8 +85,13 @@ end
 
 -- The floor each probe has to meet. An older tool answers like a tool that
 -- does not know a command, and the answer would be read as "not this VCS".
+--
+-- git's is 2.31 rather than the 2.28 the vendored contract names: the flow reads
+-- `git rev-parse --path-format=absolute --git-common-dir`, and --path-format
+-- arrived in 2.31. Every other git command here runs on an older git; this one
+-- word is what raises the floor.
 local JJ_FLOOR = "0.47"
-local GIT_FLOOR = "2.28"
+local GIT_FLOOR = "2.31"
 
 -- The root a probe answered with, or nil when it did not name one: the first
 -- line of stdout, trimmed, which is what `jj workspace root` and `git
