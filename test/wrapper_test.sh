@@ -527,8 +527,13 @@ dest=$tmp/bad-mode
 rm -rf -- "$dest"
 ran=$((ran + 1))
 run_wrapper feat/x1 git feat-x1 origin/main origin "$dest" switch agent "/brainstorming"
-if [ -s "$tmp/git-words" ] && grep -qx 'worktree' "$tmp/git-words"; then
-  fail "an unrecognised mode never reaches git's worktree step" \
+# The refusal above runs before the fetch, so git is asked nothing at all: the
+# stand-in's record is not even created, and that is the assertion. Reading the
+# record with `grep` and a hidden stderr passed whether or not the file was
+# there -- an emptied record, or one kept from an earlier case, said nothing --
+# so the whole file is what is checked, and its presence fails.
+if [ -e "$tmp/git-words" ]; then
+  fail "an unrecognised mode is refused before git is asked anything" \
     "git was given: $(cat "$tmp/git-words")"
 fi
 
