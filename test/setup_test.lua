@@ -197,10 +197,26 @@ local M = dofile(here .. "/../init.lua")
 local WRAPPER_LISTING = "worktree /x/pmm-iris\nbare\n\n"
   .. "worktree /x/pmm-iris/main\nHEAD abc\nbranch refs/heads/main\n"
 
+-- What `git worktree list --porcelain` prints for the wrapper this flow is built
+-- for: the bare repository at the wrapper root first, then the checkouts beside
+-- it. This repository's own shape, and the one where the base and the probed
+-- checkout are two different directories.
+local WRAPPER_LISTING = "worktree /x/pmm-iris\nbare\n\n"
+  .. "worktree /x/pmm-iris/main\nHEAD abc\nbranch refs/heads/main\n"
+
+-- The commands detection runs, exactly as the module spells them. Every driver
+-- in it goes through the login shell, where the user's tools are, so a reply is
+-- filed under the whole command line rather than under a program name -- and
+-- these four git reads and the jj pair are the ones the assertions count.
+local JJ_PROBE = "jj workspace root"
+local JJ_CONVERT = "jj git colocation enable"
+local GIT_TOPLEVEL = "git --no-optional-locks rev-parse --show-toplevel"
+local GIT_LISTING = "git --no-optional-locks worktree list --porcelain"
+local GIT_COMMON =
+  "git --no-optional-locks rev-parse --path-format=absolute --git-common-dir"
+
 -- A stub that answers the way a project this flow can use does, so each refusal
--- test only has to break the one thing it is about. Every git read is one argv
--- of its own, so the reply is keyed by the verb: one reply per program would
--- answer the listing with the toplevel and the common directory with the listing.
+-- test only has to break the one thing it is about.
 --
 -- The options are the one answer a test wants to change: `jj` is what the jj
 -- probe says, `uncolocated` makes git blind to the repository until the
@@ -211,41 +227,38 @@ local function project_stub(options)
   local stub = fresh_rex()
   local converted = false
 
-  stub.exec_replies.jj = function(argv)
-    if argv[2] == "git" and argv[3] == "colocation" and argv[4] == "enable" then
-      if options.convert ~= nil then return options.convert end
-      converted = true
-      return { ok = true, code = 0,
-        stdout = "Workspace successfully converted into a colocated Jujutsu/Git workspace.\n",
-        stderr = "" }
-    end
+  stub.exec_replies[JJ_CONVERT] = function()
+    if options.convert ~= nil then return options.convert end
+    converted = true
+    return { ok = true, code = 0,
+      stdout = "Workspace successfully converted into a colocated Jujutsu/Git workspace.\n",
+      stderr = "" }
+  end
+
+  -- jj runs and says no, which is what a plain git checkout looks like from here:
+  -- a jj the login shell cannot find exits 127, which is a refusal naming the
+  -- floor, so a stub that could not start would be testing that path instead.
+  stub.exec_replies[JJ_PROBE] = function()
     if options.jj ~= nil then return options.jj end
-    -- jj runs and says no, which is what a plain git checkout looks like from
-    -- here: a jj that could not be started at all is a refusal naming the floor,
-    -- so a stub with no reply for jj would be testing that path instead.
     return { ok = false, code = 1, stdout = "",
       stderr = "Error: The repository does not exist: /x/pmm-iris/main\n" }
   end
 
-  stub.exec_replies.git = function(argv)
-    local command = table.concat(argv, " ")
-    if command:find("rev-parse --show-toplevel", 1, true) then
-      if options.toplevel ~= nil then return options.toplevel end
-      if options.uncolocated and not converted then
-        return { ok = false, code = 128, stdout = "",
-          stderr = "fatal: not a git repository (or any of the parent directories): .git\n" }
-      end
-      return { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" }
+  stub.exec_replies[GIT_TOPLEVEL] = function()
+    if options.toplevel ~= nil then return options.toplevel end
+    if options.uncolocated and not converted then
+      return { ok = false, code = 128, stdout = "",
+        stderr = "fatal: not a git repository (or any of the parent directories): .git\n" }
     end
-    if command:find("worktree list --porcelain", 1, true) then
-      if options.listing ~= nil then return options.listing end
-      return { ok = true, code = 0, stdout = WRAPPER_LISTING, stderr = "" }
-    end
-    if command:find("--git-common-dir", 1, true) then
-      if options.common ~= nil then return options.common end
-      return { ok = true, code = 0, stdout = "/x/pmm-iris/.git\n", stderr = "" }
-    end
-    return { ok = false, code = 129, stdout = "", stderr = "usage: git\n" }
+    return { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" }
+  end
+  stub.exec_replies[GIT_LISTING] = function()
+    if options.listing ~= nil then return options.listing end
+    return { ok = true, code = 0, stdout = WRAPPER_LISTING, stderr = "" }
+  end
+  stub.exec_replies[GIT_COMMON] = function()
+    if options.common ~= nil then return options.common end
+    return { ok = true, code = 0, stdout = "/x/pmm-iris/.git\n", stderr = "" }
   end
 
   stub.exec_replies["bd ready --json"] = { ok = true, code = 0, stdout = "[]", stderr = "" }
@@ -283,33 +296,36 @@ local function call_for(stub, name)
   end
 end
 
--- Every exec call that ran NAME, in the order the module made them: the probes are
--- reads of one argv each, so the assertion is about which one is which and not
--- only that git was asked.
-local function calls_for(stub, name)
+-- Every exec call that ran COMMAND, in the order the module made them. Every
+-- driver in this module goes through the login shell, so a command is the whole
+-- line the shell was handed: which read is which, and how often it ran, is what
+-- these assertions are about.
+local function calls_for(stub, command)
   local found = {}
   for _, call in ipairs(stub.exec_calls) do
-    if program(call) == name then found[#found + 1] = call end
+    if program(call) == command then found[#found + 1] = call end
   end
   return found
 end
 
--- The recorded call whose argv is exactly this one, for the commands that are
--- not the program's only invocation -- a conversion, say. An empty table rather
--- than nil, so a call that never ran is a named FAIL and not a Lua error.
-local function call_with(stub, argv)
-  for _, call in ipairs(stub.exec_calls) do
-    if same(call.argv, argv) then return call end
-  end
-  return {}
+-- The first call that ran COMMAND. An empty table rather than nil, so a command
+-- that never ran is a named FAIL and not a Lua error.
+local function call_with(stub, command)
+  return calls_for(stub, command)[1] or {}
 end
 
--- How many times a call with exactly this argv ran, for the assertions about a
--- command that runs once and never again.
-local function times(stub, argv)
+-- How many times COMMAND ran, for the assertions about a command that runs once
+-- and never again.
+local function times(stub, command)
+  return #calls_for(stub, command)
+end
+
+-- How many of the module's commands ask git anything, whatever they ask: the
+-- count is what pins "three reads" when the reads themselves are pinned below.
+local function git_reads(stub)
   local count = 0
   for _, call in ipairs(stub.exec_calls) do
-    if same(call.argv, argv) then count = count + 1 end
+    if tostring(program(call)):find("^git ") ~= nil then count = count + 1 end
   end
   return count
 end
@@ -388,30 +404,33 @@ eq("a table with one bad value applies none of it", M.options, options_before)
 
 -- project_for() -------------------------------------------------------------
 
--- jj's own command for turning a non-colocated checkout into one git can read,
--- which the cases below assert ran once and not twice.
-local CONVERT = { "jj", "git", "colocation", "enable" }
-
--- The two probes run as given, with no shell in the way: each is an argv, and
--- the three git reads after them are argvs of their own, so where and what each
--- one asks is asserted rather than assumed. bd and the script are the ones that
--- go through the login shell, below.
+-- The two probes and the two git reads after them all go through the login
+-- shell, because that is where the user's tools are: Rex hands an action a
+-- minimal PATH that knows neither mise nor Homebrew, and jj is not on it at all.
+-- So the whole command line is what is asserted, and the directory travels as the
+-- process's own.
 local stub = project_stub()
 local project, message = M.project_for("/x/pmm-iris/main")
-eq("jj is asked for the workspace root", call_for(stub, "jj").argv,
-  { "jj", "workspace", "root" })
-eq("jj is asked in the directory the flow was started in", call_for(stub, "jj").cwd,
+eq("jj is asked for the workspace root in the login shell", call_for(stub, JJ_PROBE).argv,
+  { shell(), "-lc", JJ_PROBE })
+eq("jj is asked in the directory the flow was started in", call_for(stub, JJ_PROBE).cwd,
   "/x/pmm-iris/main")
-eq("the git probe asks for the toplevel", calls_for(stub, "git")[1].argv,
-  { "git", "--no-optional-locks", "-C", "/x/pmm-iris/main", "rev-parse", "--show-toplevel" })
-eq("the listing is read from the probed checkout", calls_for(stub, "git")[2].argv,
-  { "git", "--no-optional-locks", "-C", "/x/pmm-iris/main", "worktree", "list", "--porcelain" })
-eq("the common directory is read for the name", calls_for(stub, "git")[3].argv,
-  { "git", "--no-optional-locks", "-C", "/x/pmm-iris/main", "rev-parse",
-    "--path-format=absolute", "--git-common-dir" })
+eq("the git probe asks for the toplevel in the login shell", call_for(stub, GIT_TOPLEVEL).argv,
+  { shell(), "-lc", GIT_TOPLEVEL })
+eq("the git probe runs in the directory the flow was started in",
+  call_with(stub, GIT_TOPLEVEL).cwd, "/x/pmm-iris/main")
+eq("the listing is read through the login shell", call_with(stub, GIT_LISTING).argv,
+  { shell(), "-lc", GIT_LISTING })
+eq("the listing runs in the probed checkout", call_with(stub, GIT_LISTING).cwd,
+  "/x/pmm-iris/main")
+eq("the common directory is read for the name", call_with(stub, GIT_COMMON).argv,
+  { shell(), "-lc", GIT_COMMON })
+eq("the common directory is read in the probed checkout", call_with(stub, GIT_COMMON).cwd,
+  "/x/pmm-iris/main")
 -- In a colocated jj checkout git may never take a lock, so the flag is on every
--- read -- and three reads are the whole of what this call makes.
-eq("git is read three times, each with --no-optional-locks", #calls_for(stub, "git"), 3)
+-- read -- and no path is spliced into a command line, which is why each of these
+-- is one constant line.
+eq("git is read three times, and only with --no-optional-locks", git_reads(stub), 3)
 
 eq("the vcs that owns the directory", project and project.vcs, "git")
 eq("the root is the checkout the probes named", project and project.root,
@@ -427,9 +446,8 @@ eq("a directory that needed no change has no notice", project and project.notice
 stub = project_stub{ jj = { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" } }
 project = M.project_for("/x/pmm-iris/main")
 eq("a colocated checkout is a jj project", project and project.vcs, "jj")
-eq("a colocated checkout still reads git for the listing", calls_for(stub, "git")[2].argv,
-  { "git", "--no-optional-locks", "-C", "/x/pmm-iris/main", "worktree", "list", "--porcelain" })
-eq("a colocated checkout converts nothing", times(stub, CONVERT), 0)
+eq("a colocated checkout still reads git for the listing", times(stub, GIT_LISTING), 1)
+eq("a colocated checkout converts nothing", times(stub, JJ_CONVERT), 0)
 eq("a colocated checkout has no notice", project and project.notices, {})
 
 -- A non-colocated jj checkout answers jj and nothing of git's. It is converted
@@ -438,7 +456,7 @@ eq("a colocated checkout has no notice", project and project.notices, {})
 stub = project_stub{ jj = { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" },
   uncolocated = true }
 project = M.project_for("/x/pmm-iris/main")
-eq("a non-colocated checkout converts in place", call_with(stub, CONVERT).cwd,
+eq("a non-colocated checkout converts in place", call_with(stub, JJ_CONVERT).cwd,
   "/x/pmm-iris/main")
 eq("a non-colocated checkout is a jj project", project and project.vcs, "jj")
 eq("a non-colocated checkout reports one notice", project and #project.notices, 1)
@@ -451,7 +469,7 @@ eq("a converted checkout still answers main", project and project.main,
   "/x/pmm-iris/main")
 
 project = M.project_for("/x/pmm-iris/main")
-eq("a second call converts nothing", times(stub, CONVERT), 1)
+eq("a second call converts nothing", times(stub, JJ_CONVERT), 1)
 eq("a second call reports no notice", project and project.notices, {})
 
 -- A conversion that fails is a loud error carrying jj's own words, never a flow
@@ -482,13 +500,15 @@ contains("a directory in neither says where to start", none_message, "Start the 
 -- A probe that could not start at all is not a tool saying no: a machine without
 -- jj must not look like a plain git repository, so it is refused by floor.
 stub = project_stub()
-stub.exec_replies.jj = nil          -- a jj Rex cannot start
+stub.exec_replies[JJ_PROBE] = { ok = false, code = 127, stdout = "",
+  stderr = "zsh: command not found: jj\n" }
 eq("a jj that did not run is a refusal naming its floor",
   select(2, M.project_for("/x/pmm-iris/main")),
   "jj did not run (exit 127); jj 0.47 or newer is required")
 
 stub = project_stub()
-stub.exec_replies.git = nil         -- a git Rex cannot start
+stub.exec_replies[GIT_TOPLEVEL] = { ok = false, code = 127, stdout = "",
+  stderr = "sh: git: command not found\n" }
 eq("a git that did not run is a refusal naming its floor",
   select(2, M.project_for("/x/pmm-iris/main")),
   "git did not run (exit 127); git 2.28 or newer is required")

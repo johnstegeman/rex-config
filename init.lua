@@ -886,8 +886,15 @@ function M.project_for(cwd)
   -- it is read as exit 127, the code a shell gives a program it does not have, so
   -- that vcs_state refuses it by name and floor rather than falling through to the
   -- other probe -- a machine with no jj must not look like a plain git repository.
-  local jj = run({ "jj", "workspace", "root" }, cwd) or { code = 127 }
-  local git = run({ "git", "--no-optional-locks", "-C", cwd, "rev-parse", "--show-toplevel" })
+  --
+  -- Every driver here runs in the login shell, like the rest of this module: that
+  -- is where the user's tools actually are -- Rex hands an action the minimal PATH
+  -- that knows neither mise nor Homebrew, and jj lives there and not on it -- so a
+  -- jj probe read on Rex's own PATH would answer "did not run" for every jj
+  -- project. Every word in these command lines is a constant and the directory
+  -- travels as the process's own, so no path is ever spliced into shell text.
+  local jj = run_in_shell("jj workspace root", cwd) or { code = 127 }
+  local git = run_in_shell("git --no-optional-locks rev-parse --show-toplevel", cwd)
     or { code = 127 }
 
   local state, why = M.vcs_state(jj, git)
@@ -901,7 +908,7 @@ function M.project_for(cwd)
     -- below are git's. The conversion is jj's own command -- git never mutates a
     -- jj checkout -- and it is idempotent, so a second detection runs it too and
     -- has nothing to report.
-    local converted, convert_reason = run({ "jj", "git", "colocation", "enable" }, state.root)
+    local converted, convert_reason = run_in_shell("jj git colocation enable", state.root)
     if converted == nil or converted.code ~= 0 then
       return nil, "could not turn " .. state.root .. " into a colocated jj checkout: "
         .. first_line(converted and converted.stderr or convert_reason)
@@ -914,8 +921,8 @@ function M.project_for(cwd)
   -- The listing is a read, so it carries the flag and runs in a jj checkout as
   -- well: the base is its first record, which is the primary checkout from
   -- whatever directory git is asked in.
-  local listing, listing_reason = run({ "git", "--no-optional-locks", "-C", state.root,
-    "worktree", "list", "--porcelain" })
+  local listing, listing_reason = run_in_shell(
+    "git --no-optional-locks worktree list --porcelain", state.root)
   if listing == nil or listing.code ~= 0 then
     return nil, "git could not list the worktrees of " .. state.root .. ": "
       .. first_line(listing and listing.stderr or listing_reason)
@@ -926,8 +933,8 @@ function M.project_for(cwd)
   -- Only the absolute form of the common directory names a project: the plain one
   -- prints ".git", which project_from_common_dir refuses rather than turn into
   -- empty strings.
-  local common, common_reason = run({ "git", "--no-optional-locks", "-C", state.root,
-    "rev-parse", "--path-format=absolute", "--git-common-dir" })
+  local common, common_reason = run_in_shell(
+    "git --no-optional-locks rev-parse --path-format=absolute --git-common-dir", state.root)
   if common == nil or common.code ~= 0 then
     return nil, "git could not name the common directory of " .. state.root .. ": "
       .. first_line(common and common.stderr or common_reason)
