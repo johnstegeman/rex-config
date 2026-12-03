@@ -184,10 +184,23 @@ end
 -- Where the project's main checkout is: a bare base is a wrapper that holds
 -- only .git, so its checkout is the worktree named main beside it, and any
 -- other base is a checkout itself.
+--
+-- The exception is the colocated jj wrapper jinit and jclone build: jj's
+-- `default` workspace sits at the wrapper root, so the base is a working tree
+-- there, and main is the workspace beside it. The listing already names it --
+-- the base holds a checkout called main -- and taking it is what puts a new
+-- directory INSIDE the wrapper rather than beside it, which is where the
+-- wrapper layout puts every checkout it holds.
 function M.main_dir(worktrees, base)
   local first = type(worktrees) == "table" and worktrees[1] or nil
+  local beside = tostring(base) .. "/main"
   if type(first) == "table" and first.bare then
-    return tostring(base) .. "/main"
+    return beside
+  end
+  for _, record in ipairs(type(worktrees) == "table" and worktrees or {}) do
+    if type(record) == "table" and record.path == beside then
+      return beside
+    end
   end
   return base
 end

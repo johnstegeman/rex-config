@@ -111,6 +111,13 @@ eq("workspace: no main at all names no directory", M.workspace_dir(nil, "feat/x"
 -- where base has to be for its worktrees to be siblings of it.
 local colocated = { { path = "/w/repo" }, { path = "/w/repo/main" } }
 eq("base: a wrapper probed at its own root is its own base", M.base_dir(colocated, "/w/repo"), "/w/repo")
+-- ... and its main is still the workspace BESIDE it, not the root: `default`
+-- sitting at the wrapper root makes the base a working tree, so the rule for a
+-- working-tree base would name the wrapper -- and then a new directory would be
+-- the wrapper's sibling instead of one of the checkouts it holds. The listing
+-- names <base>/main, and that is the checkout the flow works in.
+eq("main: the colocated wrapper's main is the workspace beside it", M.main_dir(colocated, "/w/repo"), "/w/repo/main")
+eq("workspace: a new directory is inside the colocated wrapper", M.workspace_dir("/w/repo/main", "feat/x"), "/w/repo/feat-x")
 
 -- A repository that is just a repository has neither a wrapper nor a main
 -- checkout to name, so it is its own base and its own main.
