@@ -7,7 +7,7 @@ function gclone --description "Clone an existing repo into the wrapper layout: b
   # main`, and <dir>/.beads is the beads database, RECOVERED from origin's
   # refs/dolt/data by bd bootstrap (not minted: the issues come with it).
   #
-  # Nothing sets the repository up: no hook file, no .worktreeinclude, no install.
+  # Nothing sets the repository up: no hook file, no file copy, no install.
   # The flow runs no setup of its own -- a repo that needs preparation declares it
   # in mise.toml, and mise runs it.
   #

@@ -9,7 +9,7 @@ function ginit --description "Initialize a new beads repo wrapper from an empty 
   #   <dir>/main     main's worktree, made beside it with `git worktree add main main`
   #   <dir>/.beads   embedded Dolt db at the wrapper root; dolt remote = the gh repo
   #
-  # Nothing sets the repository up: no hook file, no .worktreeinclude, no install.
+  # Nothing sets the repository up: no hook file, no file copy, no install.
   # The flow runs no setup of its own -- a repo that needs preparation declares it
   # in mise.toml, and mise runs it.
   #
