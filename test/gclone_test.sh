@@ -94,7 +94,7 @@ case "$1" in
   bootstrap)
     # bootstrap recovers a database INTO a repository, and in the wrapper layout
     # that repository is the wrapper: the bare .git this worktree belongs to.
-    common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
+    common=$(git --no-optional-locks rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || {
       printf 'standin bd: not inside a git repository (%s)\n' "$PWD" >&2
       exit 1
     }
@@ -106,7 +106,7 @@ case "$1" in
     mkdir -p "$wrapper/.beads/embeddeddolt"
     printf '{\n  "database": "dolt",\n  "backend": "dolt",\n  "dolt_mode": "embedded",\n  "dolt_database": "beads"\n}\n' \
       >"$wrapper/.beads/metadata.json"
-    printf 'sync:\n    remote: "%s"\n' "$(git -C "$wrapper" config --get remote.origin.url)" \
+    printf 'sync:\n    remote: "%s"\n' "$(git -C "$wrapper" --no-optional-locks config --get remote.origin.url)" \
       >"$wrapper/.beads/config.yaml"
     ;;
   init)
@@ -114,7 +114,7 @@ case "$1" in
     mkdir -p "$PWD/.beads/embeddeddolt"
     printf '{\n  "database": "dolt",\n  "backend": "dolt",\n  "dolt_mode": "embedded",\n  "dolt_database": "beads"\n}\n' \
       >"$PWD/.beads/metadata.json"
-    printf 'sync:\n    remote: "%s"\n' "$(git config --get remote.origin.url)" \
+    printf 'sync:\n    remote: "%s"\n' "$(git --no-optional-locks config --get remote.origin.url)" \
       >"$PWD/.beads/config.yaml"
     ;;
 esac
@@ -258,7 +258,7 @@ if [ -e "$tmp/w/setup" ]; then
   fail "the setup worktree is removed" "$tmp/w/setup still exists"
 fi
 ran=$((ran + 1))
-setup_branch=$(git -C "$tmp/w" branch --list chore/setup 2>/dev/null)
+setup_branch=$(git -C "$tmp/w" --no-optional-locks branch --list chore/setup 2>/dev/null)
 if [ -n "$setup_branch" ]; then
   fail "the setup branch is deleted" "[$setup_branch]"
 fi

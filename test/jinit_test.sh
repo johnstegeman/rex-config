@@ -304,12 +304,12 @@ fi
 ran=$((ran + 1))
 if [ ! -d "$tmp/w/.git" ]; then
   fail "the wrapper holds a visible .git" "no $tmp/w/.git"
-elif [ "$(git --no-optional-locks -C "$tmp/w" rev-parse --is-bare-repository 2>&1)" != false ]; then
+elif [ "$(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != false ]; then
   fail "the wrapper's .git is a working tree, not bare" \
-    "git says: $(git --no-optional-locks -C "$tmp/w" rev-parse --is-bare-repository 2>&1)"
+    "git says: $(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)"
 fi
 ran=$((ran + 1))
-origin=$(git --no-optional-locks -C "$tmp/w" config --get remote.origin.url 2>/dev/null)
+origin=$(git -C "$tmp/w" --no-optional-locks config --get remote.origin.url 2>/dev/null)
 if [ "$origin" != "$remote" ]; then
   fail "the wrapper's origin is the remote" "origin: [$origin]"
 fi
@@ -347,7 +347,7 @@ esac
 #    "the seed was committed and pushed" is what a fresh clone gets, and it is
 #    read with git because this is the second opinion from the other side.
 ran=$((ran + 1))
-seed_files=$(git --no-optional-locks -C "$remote" ls-tree -r --name-only main 2>/dev/null \
+seed_files=$(git -C "$remote" --no-optional-locks ls-tree -r --name-only main 2>/dev/null \
   | LC_ALL=C sort | tr '\n' ' ')
 for want in README.md .gitignore; do
   ran=$((ran + 1))
@@ -365,7 +365,7 @@ fi
 # The ignore rules themselves: they are this commit's content, and a wrong
 # .gitignore means an ignored file (.env, a db) walks into a later commit.
 ran=$((ran + 1))
-seed_gitignore=$(git --no-optional-locks -C "$remote" show main:.gitignore 2>/dev/null)
+seed_gitignore=$(git -C "$remote" --no-optional-locks show main:.gitignore 2>/dev/null)
 if [ "$seed_gitignore" != $'.env\n.beads/' ]; then
   fail "the seed .gitignore is jinit's two entries" "[$seed_gitignore]"
 fi
@@ -531,7 +531,7 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
     fail "the real bd put its db at the wrapper root" "no $tmp/rw/.beads/embeddeddolt"
   fi
   ran=$((ran + 1))
-  if [ ! -d "$tmp/rw/.jj/repo" ] || [ "$(git --no-optional-locks -C "$tmp/rw" rev-parse --is-bare-repository 2>&1)" != false ]; then
+  if [ ! -d "$tmp/rw/.jj/repo" ] || [ "$(git -C "$tmp/rw" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != false ]; then
     fail "the real-bd wrapper is colocated with a visible .git" "$(ls -a "$tmp/rw")"
   fi
   ran=$((ran + 1))
@@ -544,9 +544,9 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
     fail "the db's dolt remote is the git remote" "[$dolt_remotes]"
   fi
   ran=$((ran + 1))
-  if [ -z "$(git --no-optional-locks -C "$real_remote" for-each-ref --format='%(refname)' refs/dolt/data 2>/dev/null)" ]; then
+  if [ -z "$(git -C "$real_remote" --no-optional-locks for-each-ref --format='%(refname)' refs/dolt/data 2>/dev/null)" ]; then
     fail "the beads history reached the remote" \
-      "$(git --no-optional-locks -C "$real_remote" for-each-ref --format='%(refname)')"
+      "$(git -C "$real_remote" --no-optional-locks for-each-ref --format='%(refname)')"
   fi
 else
   printf '(skipping the real-bd pass; REX_TEST_REAL_BD=1 runs it)\n'

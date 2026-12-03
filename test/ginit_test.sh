@@ -88,7 +88,7 @@ case "$1" in
     mkdir -p "$PWD/.beads/embeddeddolt"
     printf '{\n  "database": "dolt",\n  "backend": "dolt",\n  "dolt_mode": "embedded",\n  "dolt_database": "beads"\n}\n' \
       >"$PWD/.beads/metadata.json"
-    printf 'sync:\n    remote: "%s"\n' "$(git config --get remote.origin.url)" \
+    printf 'sync:\n    remote: "%s"\n' "$(git --no-optional-locks config --get remote.origin.url)" \
       >"$PWD/.beads/config.yaml"
     ;;
 esac
@@ -285,7 +285,7 @@ if [ -e "$tmp/w/setup" ]; then
   fail "the seed worktree is removed" "$tmp/w/setup still exists"
 fi
 ran=$((ran + 1))
-setup_branch=$(git -C "$tmp/w" branch --list chore/setup 2>/dev/null)
+setup_branch=$(git -C "$tmp/w" --no-optional-locks branch --list chore/setup 2>/dev/null)
 if [ -n "$setup_branch" ]; then
   fail "the seed branch is deleted" "[$setup_branch]"
 fi
