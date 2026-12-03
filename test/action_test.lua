@@ -355,6 +355,11 @@ end
 -- A stub for the whole flow: the project resolves, bd has a database, the
 -- script prints its rows, and a new branch on BEAD gets its tab. A test that
 -- wants one step to fail overrides that one reply and nothing else.
+
+-- What `git worktree list --porcelain` prints for the wrapper the flow is started
+-- in: the bare repository at the wrapper root, then the main checkout beside it.
+local WRAPPER_LISTING = "worktree " .. ROOT .. "\nbare\n\n"
+  .. "worktree " .. MAIN .. "\nHEAD abc\nbranch refs/heads/main\n"
 local function project_stub(overrides)
   local stub = fresh_rex()
   overrides = overrides or {}
@@ -366,20 +371,16 @@ local function project_stub(overrides)
     end,
   }
 
-  -- Project resolution: git names the repository, worktrunk names the main
-  -- worktree.
-  stub.json = {
-    decode = function(text)
-      if text == overrides.wt_json_in then
-        return overrides.wt_json
-      end
-      return { items = { { worktree = { path = MAIN, main = true } } } }
-    end,
-    encode = function() error("action_test: rex.json.encode was called, but no test stubs it", 2) end,
-  }
-  stub.on_exec("rev-parse --path-format=absolute",
-    { ok = true, code = 0, stdout = ROOT .. "/.git\n", stderr = "" })
-  stub.on_exec("wt list --format=json", { ok = true, code = 0, stdout = "wt list", stderr = "" })
+  -- Project resolution: the two probes, then the three git reads. jj runs and says
+  -- no -- this is a git worktree -- and git answers with the worktree it was asked
+  -- from, the wrapper's listing, and the wrapper's common directory.
+  stub.on_exec("workspace root", { ok = false, code = 1, stdout = "",
+    stderr = "Error: The repository does not exist\n" })
+  stub.on_exec("rev-parse --show-toplevel",
+    { ok = true, code = 0, stdout = MAIN .. "\n", stderr = "" })
+  stub.on_exec("worktree list --porcelain",
+    { ok = true, code = 0, stdout = WRAPPER_LISTING, stderr = "" })
+  stub.on_exec("--git-common-dir", { ok = true, code = 0, stdout = ROOT .. "/.git\n", stderr = "" })
   -- A database is there: bd answers.
   stub.on_exec("bd ready --json", { ok = true, code = 0, stdout = "[]", stderr = "" })
   -- The script's three listing verbs.
@@ -470,11 +471,12 @@ end
 
 do
   local stub = project_stub()
-  stub.on_exec("rev-parse --path-format=absolute",
+  stub.on_exec("rev-parse --show-toplevel",
     { ok = false, code = 128, stdout = "", stderr = "fatal: not a git repository\n" })
   local ok, message = pcall(in_memory, M.work_new, ctx(), {})
   eq("a directory outside a repository fails", ok, false)
-  eq("a directory outside a repository is named", message, "not a git repository: " .. CWD)
+  contains("a directory outside a repository is named as neither", message,
+    "neither a git worktree nor a jj workspace")
   eq("a directory outside a repository asks nothing", #stub.questions, 0)
 end
 

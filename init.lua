@@ -871,52 +871,83 @@ local function call(method, request)
   return reply
 end
 
--- The project a directory belongs to: its root and name from git's common
--- directory, and the main worktree from worktrunk. Returns nil and a message
--- naming the reason when the directory is not in a repository this can use.
+-- The project a directory belongs to, asked with the two probes the contract
+-- names: which VCS owns the directory and its root, the directory the
+-- repository's checkouts hang off, the checkout main lives in, and the project's
+-- name. Returns nil and a message naming the reason and the remedy when the
+-- directory is not a checkout this flow can use.
+--
+-- `notices` carries one line per state change this call had to make, and it
+-- belongs to the call that made it: converting a non-colocated jj checkout in
+-- place, because every git read below needs a colocated one. A caller prints
+-- them; a detection that changed nothing returns none.
 function M.project_for(cwd)
-  local git, git_reason = run({ "git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir" })
-  if git == nil then
-    return nil, "git could not be run: " .. tostring(git_reason)
-  end
-  if git.code ~= 0 then
-    return nil, "not a git repository: " .. cwd
+  -- A probe that could not start at all is not a tool saying "not my checkout":
+  -- it is read as exit 127, the code a shell gives a program it does not have, so
+  -- that vcs_state refuses it by name and floor rather than falling through to the
+  -- other probe -- a machine with no jj must not look like a plain git repository.
+  local jj = run({ "jj", "workspace", "root" }, cwd) or { code = 127 }
+  local git = run({ "git", "--no-optional-locks", "-C", cwd, "rev-parse", "--show-toplevel" })
+    or { code = 127 }
+
+  local state, why = M.vcs_state(jj, git)
+  if state == nil then
+    return nil, why
   end
 
-  -- Only the absolute form names a project: the plain one prints ".git", which
-  -- project_from_common_dir refuses rather than turn into empty strings.
-  local common_dir = (git.stdout or ""):gsub("%s+$", "")
-  local project = M.project_from_common_dir(common_dir)
-  if project == nil then
-    return nil, "could not resolve the project root of " .. cwd
-  end
-
-  local listed, list_reason = run_in_shell("wt list --format=json", project.root)
-  if listed == nil or listed.code ~= 0 then
-    return nil, "worktrunk could not list worktrees for " .. project.root .. ": "
-      .. first_line(listed and listed.stderr or list_reason)
-  end
-
-  -- main_worktree reads the decoded document, not raw text: raw JSON is never a
-  -- table. rex.json.decode reports bad text by returning nil and a reason rather
-  -- than raising, so the value decides -- and what it is, when it is not an
-  -- object, is what the message names.
-  local decoded, decode_reason = rex.json.decode(listed.stdout or "")
-  if type(decoded) ~= "table" then
-    local why
-    if decode_reason ~= nil then
-      why = tostring(decode_reason)
-    else
-      why = "the listing decoded to a " .. type(decoded) .. ", not an object"
+  local notices = {}
+  if state.vcs == "jj" and probe_root(git) == nil then
+    -- A non-colocated jj checkout answers jj and nothing of git's, and the reads
+    -- below are git's. The conversion is jj's own command -- git never mutates a
+    -- jj checkout -- and it is idempotent, so a second detection runs it too and
+    -- has nothing to report.
+    local converted, convert_reason = run({ "jj", "git", "colocation", "enable" }, state.root)
+    if converted == nil or converted.code ~= 0 then
+      return nil, "could not turn " .. state.root .. " into a colocated jj checkout: "
+        .. first_line(converted and converted.stderr or convert_reason)
+        .. ". Run jj git colocation enable there to see why."
     end
-    return nil, "could not read the worktrunk listing for " .. project.root .. ": " .. why
-  end
-  local main = M.main_worktree(decoded)
-  if main == nil then
-    return nil, "no main worktree found for " .. project.root
+    notices[#notices + 1] = "converted " .. state.root
+      .. " into a colocated jj checkout (jj git colocation enable), so git can read it"
   end
 
-  return { root = project.root, name = project.name, main = main }
+  -- The listing is a read, so it carries the flag and runs in a jj checkout as
+  -- well: the base is its first record, which is the primary checkout from
+  -- whatever directory git is asked in.
+  local listing, listing_reason = run({ "git", "--no-optional-locks", "-C", state.root,
+    "worktree", "list", "--porcelain" })
+  if listing == nil or listing.code ~= 0 then
+    return nil, "git could not list the worktrees of " .. state.root .. ": "
+      .. first_line(listing and listing.stderr or listing_reason)
+  end
+  local worktrees = M.parse_worktrees(listing.stdout)
+  local base = M.base_dir(worktrees, state.root)
+
+  -- Only the absolute form of the common directory names a project: the plain one
+  -- prints ".git", which project_from_common_dir refuses rather than turn into
+  -- empty strings.
+  local common, common_reason = run({ "git", "--no-optional-locks", "-C", state.root,
+    "rev-parse", "--path-format=absolute", "--git-common-dir" })
+  if common == nil or common.code ~= 0 then
+    return nil, "git could not name the common directory of " .. state.root .. ": "
+      .. first_line(common and common.stderr or common_reason)
+  end
+  local common_dir = (common.stdout or ""):gsub("%s+$", "")
+  local named = M.project_from_common_dir(common_dir)
+  if named == nil then
+    return nil, "could not resolve the project name of " .. state.root
+      .. " from the common directory git named (" .. common_dir
+      .. "); run git rev-parse --path-format=absolute --git-common-dir there to see it"
+  end
+
+  return {
+    vcs = state.vcs,
+    root = state.root,
+    base = base,
+    main = M.main_dir(worktrees, base),
+    name = named.name,
+    notices = notices,
+  }
 end
 
 -- bd's own way of saying a directory has no database. A failure that says
