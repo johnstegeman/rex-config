@@ -91,14 +91,6 @@ eq("project_from_common_dir relative", M.project_from_common_dir(".git"), nil)
 -- be: nil rather than a Lua error, the way wt_switch_argv guards.
 eq("project_from_common_dir non-string", M.project_from_common_dir(42), nil)
 eq("project_from_common_dir nil", M.project_from_common_dir(nil), nil)
-eq("main_worktree schema2", M.main_worktree({ items = { { worktree = { path = "/r/main", main = true } }, { worktree = { path = "/r/feat", main = false } } } }), "/r/main")
-eq("main_worktree legacy", M.main_worktree({ { path = "/r/main", is_main = true }, { path = "/r/feat" } }), "/r/main")
--- A producer that quoted the flag: "true" is the main worktree too, since the
--- alternative is losing the project altogether.
-eq("main_worktree string flag", M.main_worktree({ items = { { worktree = { path = "/r/main", main = "true" } } } }), "/r/main")
-eq("main_worktree string flag false", M.main_worktree({ items = { { worktree = { path = "/r/main", main = "false" } } } }), nil)
-eq("main_worktree none", M.main_worktree({ items = {} }), nil)
-eq("main_worktree non-table items", M.main_worktree({ items = "x" }), nil)
 
 -- The rows new-work.sh prints, and what that script's verbs mean field by field.
 

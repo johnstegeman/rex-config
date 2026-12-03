@@ -49,34 +49,126 @@ function M.project_from_common_dir(common_dir)
   return { root = root, name = name }
 end
 
--- Path of the main worktree from a decoded `wt list --format=json`.
--- Accepts schema 2 (items[].worktree.path + items[].worktree.main) and the
--- legacy flat shape ([].path + [].is_main); nil when neither flags a main.
-function M.main_worktree(list_json)
-  if type(list_json) ~= "table" then
-    return nil
-  end
-  local items = list_json.items or list_json
-  if type(items) ~= "table" then
-    return nil
-  end
-  for _, item in ipairs(items) do
-    if type(item) == "table" then
-      local path, is_main
-      if type(item.worktree) == "table" then
-        path, is_main = item.worktree.path, item.worktree.main
-      else
-        path, is_main = item.path, item.is_main
-      end
-      -- A literal true is what rex.json.decode gives for `"main": true`; the
-      -- string form is read the same way, because a producer that quoted the
-      -- flag would otherwise lose the main worktree and refuse the project.
-      if (is_main == true or is_main == "true") and type(path) == "string" then
-        return path
-      end
+-- git's worktree listing, as `git worktree list --porcelain` prints it: records
+-- are separated by a blank line, each record opens with `worktree <path>`, and a
+-- record whose checkout is bare carries a line that is exactly `bare`. This is
+-- the format rather than JSON because every git this flow supports prints it,
+-- and it is a read the flow already knows how to run.
+function M.parse_worktrees(text)
+  local worktrees = {}
+  local current
+  local listing = tostring(text or "") .. "\n"
+  for line in listing:gmatch("([^\n]*)\n") do
+    local path = line:match("^worktree (.*)$")
+    if path ~= nil then
+      current = { path = path, bare = false }
+      worktrees[#worktrees + 1] = current
+    elseif line == "bare" and current ~= nil then
+      current.bare = true
+    elseif line == "" then
+      current = nil
     end
   end
-  return nil
+  return worktrees
+end
+
+-- The floor each probe has to meet. An older tool answers like a tool that
+-- does not know a command, and the answer would be read as "not this VCS".
+local JJ_FLOOR = "0.47"
+local GIT_FLOOR = "2.28"
+
+-- The root a probe answered with, or nil when it did not name one: the first
+-- line of stdout, trimmed, which is what `jj workspace root` and `git
+-- rev-parse --show-toplevel` each print.
+local function probe_root(result)
+  if type(result) ~= "table" or result.code ~= 0 then
+    return nil
+  end
+  local line = tostring(result.stdout or ""):match("^([^\n]*)") or ""
+  line = line:gsub("%s+$", "")
+  if line == "" then
+    return nil
+  end
+  return line
+end
+
+-- The message for a probe that never ran, or nil when it did: 127 is a
+-- program that is not installed and 124 is one that hung. Neither is a VCS
+-- saying this is not its checkout, and reading it as one would let a missing
+-- jj look like a plain git repository and send the flow off to mutate the
+-- wrong thing.
+local function probe_refusal(binary, result, floor)
+  if type(result) ~= "table" then
+    return nil
+  end
+  if result.code ~= 127 and result.code ~= 124 then
+    return nil
+  end
+  return binary .. " did not run (exit " .. tostring(result.code) .. "); " .. binary
+    .. " " .. floor .. " or newer is required"
+end
+
+-- Which VCS owns the directory the two probes were run in: the probe results
+-- are `jj workspace root` and `git rev-parse --show-toplevel`, each a
+-- { code, stdout } table. jj answers in a colocated checkout as well as a
+-- plain one, so jj wins the tie: it is the tool that owns the changes there,
+-- and a git verb never mutates a jj checkout.
+function M.vcs_state(jj, git)
+  local jj_root = probe_root(jj)
+  local git_root = probe_root(git)
+  if jj_root ~= nil then
+    return { vcs = "jj", root = jj_root }
+  end
+  local refusal = probe_refusal("jj", jj, JJ_FLOOR)
+  if refusal ~= nil then
+    return nil, refusal
+  end
+  if git_root ~= nil then
+    return { vcs = "git", root = git_root }
+  end
+  refusal = probe_refusal("git", git, GIT_FLOOR)
+  if refusal ~= nil then
+    return nil, refusal
+  end
+  return nil, "this directory is neither a git worktree nor a jj workspace: neither probe"
+    .. " named a checked-out root"
+end
+
+-- The directory the repository's worktrees hang off. git prints the primary
+-- checkout first whatever directory it is asked from, so the first record is
+-- the base whenever it is not the directory that was probed: in the wrapper
+-- layout a person is usually in a worktree, and the base is the wrapper beside
+-- it. Asked from the primary itself -- the bare wrapper, or a colocated jj
+-- wrapper with jj's own workspace at the root -- the answer is that directory:
+-- the records under it are the checkouts it holds and not the base they hang
+-- off, so a record at <root>/main does not make that the base.
+function M.base_dir(worktrees, root)
+  local first = type(worktrees) == "table" and worktrees[1] or nil
+  local primary = type(first) == "table" and first.path or nil
+  if primary ~= nil and primary ~= root then
+    return primary
+  end
+  return root
+end
+
+-- Where the project's main checkout is: a bare base is a wrapper that holds
+-- only .git, so its checkout is the worktree named main beside it, and any
+-- other base is a checkout itself.
+function M.main_dir(worktrees, base)
+  local first = type(worktrees) == "table" and worktrees[1] or nil
+  if type(first) == "table" and first.bare then
+    return tostring(base) .. "/main"
+  end
+  return base
+end
+
+-- Where a new checkout called `name` goes: beside the main checkout, since a
+-- worktree created at <main>/../<name> is a sibling of the one a person works
+-- in. The name is a branch, so it becomes a directory by the same rule every
+-- other name in this flow does.
+function M.workspace_dir(main, name)
+  local parent = tostring(main or ""):match("^(.*)/[^/]+$") or ".."
+  return parent .. "/" .. M.sanitize_branch(name)
 end
 
 -- The session whose label is exactly the project's name. The label is the only
