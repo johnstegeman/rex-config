@@ -562,8 +562,16 @@ ran=$((ran + 1))
 if [ "$status" -eq 0 ]; then
   fail "a directory with files in it is refused" "exit 0: $(cat "$tmp/out")"
 fi
+# ... because jclone's own refusal is what stopped it, not something earlier: a
+# run that failed for another reason would leave the failure above unpinned.
 ran=$((ran + 1))
+if ! grep -Fq 'already holds files' "$tmp/err"; then
+  fail "the refusal is jclone's own" "$(cat "$tmp/err")"
+fi
 same "the refused directory keeps its file" "$(cat "$tmp/taken/keep" 2>/dev/null)" 'keep me'
+# ... and the refusal costs the caller nothing, not even their place: it is
+# asked before mkdir and before any cd, as the usage refusal is.
+same "a refusal leaves the caller where it was" "$(tail -n 1 "$tmp/out")" "$tmp"
 
 # 13. A bootstrap that fails stops the clone before main is made, so nothing
 #     downstream is built on a wrapper with no database.
@@ -581,6 +589,12 @@ ran=$((ran + 1))
 if [ "$status" -eq 0 ]; then
   fail "a failed bootstrap fails the clone" "exit 0: $(cat "$tmp/out")"
 fi
+# ... refused by the stand-in's bootstrap, and by nothing else: its own message is
+# the one jclone passed through.
+ran=$((ran + 1))
+if ! grep -Fq 'bootstrap refused on purpose' "$tmp/err"; then
+  fail "the failed bootstrap is what failed the clone" "$(cat "$tmp/err")"
+fi
 ran=$((ran + 1))
 if [ -e "$tmp/fw/main" ]; then
   fail "a failed bootstrap leaves no main worktree" "$tmp/fw/main exists"
@@ -589,6 +603,11 @@ ran=$((ran + 1))
 if [ -e "$tmp/fw/.beads" ]; then
   fail "a failed bootstrap leaves no beads db" "$tmp/fw/.beads exists"
 fi
+# What a failed bootstrap leaves, pinned so it is deliberate: the bare store and
+# the setup worktree bootstrap ran in. The gate's shape says `setup` exists only
+# while a bootstrap runs; on this path it stays until a person removes it.
+same "a failed bootstrap leaves the bare store and the setup worktree" \
+  "$(ls -A "$tmp/fw" | sort | paste -sd' ' -)" '.git setup'
 
 # 14. A remote whose default branch is not main. The branch this builds is main,
 #     so a remote without one is refused -- and refused EARLY: before the setup

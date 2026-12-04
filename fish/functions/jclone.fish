@@ -66,18 +66,19 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
     return 1
   end
 
+  # A directory that already holds something is not one this recipe fills: it
+  # builds a wrapper around whatever is there, and `git clone --bare` would accept
+  # it and say nothing. Asked before mkdir and before any cd, so a refusal creates
+  # nothing and leaves the caller's shell where it was.
+  if test -d $argv[2]; and test (count (command ls -A $argv[2])) -gt 0
+    echo "jclone: $argv[2] already holds files; clone into a new directory" >&2
+    return 1
+  end
+
   mkdir -p $argv[2]
   or return 1
   builtin cd $argv[2]
   or return 1
-
-  # A directory that already holds something is not one this recipe fills: it
-  # builds a wrapper around whatever is there. `git clone --bare` would accept it
-  # and say nothing.
-  if test (count (command ls -A)) -gt 0
-    echo "jclone: $argv[2] already holds files; clone into a new directory" >&2
-    return 1
-  end
 
   set -l wrapper (pwd)
 
