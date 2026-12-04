@@ -72,6 +72,10 @@
 #            whose dolt database was pushed by bd itself, and asserts the issue
 #            that came with it -- the one thing a stand-in cannot prove. Not part
 #            of the default path.
+#   opt-in   REX_TEST_REAL_BUN=1 runs the fixture member's own `test` script, the
+#            script with the relative -c, with real bun inside <wrapper>/main --
+#            the regression itself, end to end. It needs the network (bun
+#            installs vitest from the registry). Not part of the default path.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -702,6 +706,43 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
   export PATH=$set_path
 else
   printf '(skipping the real-bd pass; REX_TEST_REAL_BD=1 runs it)\n'
+fi
+
+# 16. The opt-in that proves the regression is gone end to end: the member's own
+#     `test` script, with its relative `-c ../../vitest.config.ts`, run by real
+#     bun inside <wrapper>/main. The assertions above only prove nothing is
+#     checked out above main; this proves the config that script names is the one
+#     inside main, and that vitest resolves from there -- the failure the old
+#     shape produced. Off the default path because it costs a network fetch the
+#     first time (`bun install` resolves vitest from the registry) and a full
+#     install.
+if [ "${REX_TEST_REAL_BUN:-0}" = 1 ]; then
+  if ! command -v bun >/dev/null 2>&1; then
+    printf 'jclone_test: REX_TEST_REAL_BUN=1 needs bun on PATH\n' >&2
+    exit 1
+  fi
+  # `command -v` finds a shim that cannot run, too: mise installs one per
+  # configured tool and errors when no version is set, so the opt-in asks bun
+  # for its version before trusting it rather than failing later with an
+  # install error that reads like the bug under test.
+  if ! bun_said=$(bun --version 2>&1); then
+    printf 'jclone_test: REX_TEST_REAL_BUN=1 needs a bun that runs, and this one does not\n' >&2
+    printf '  bun --version said: %s\n' "$(sed -n 1p <<<"$bun_said")" >&2
+    exit 1
+  fi
+  ran=$((ran + 1))
+  if ! ( cd "$tmp/w/main" && bun install >"$tmp/bun-install" 2>&1 ); then
+    fail "bun installs the fixture workspace in main" \
+      "bun install failed in $tmp/w/main: $(sed -n 1p "$tmp/bun-install")"
+  else
+    ran=$((ran + 1))
+    if ! ( cd "$tmp/w/main/packages/logging" && bun run test >"$tmp/bun-test" 2>&1 ); then
+      fail "a member suite runs inside main" \
+        "$(sed -n 1,3p "$tmp/bun-test" | paste -sd' ' -)"
+    fi
+  fi
+else
+  printf '(skipping the real-bun pass; REX_TEST_REAL_BUN=1 runs it, with bun on PATH)\n'
 fi
 
 if [ "$fails" -ne 0 ]; then
