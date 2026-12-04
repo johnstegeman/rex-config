@@ -46,10 +46,10 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
   #
   # The remote is assumed to have a `main` branch, the way gclone's does: main is
   # the worktree this builds and the branch the flow creates from. A repo whose
-  # default branch is somewhere else stops right after the bare clone, well before
-  # the setup worktree and before any bootstrap: the message is this function's
-  # own, and what it leaves is a directory holding a bare .git and nothing else --
-  # not a half-built wrapper to clean up by hand.
+  # default branch is somewhere else stops once the bare clone and its own config
+  # and fetch are done, and well before the setup worktree and any bootstrap: the
+  # message is this function's own, and what it leaves is a directory holding a
+  # bare .git and nothing else -- not a half-built wrapper to clean up by hand.
   #
   # The directory is the recipe's to fill: mkdir makes it when it is not there, and
   # one that already holds something is refused. `git clone --bare` accepts a

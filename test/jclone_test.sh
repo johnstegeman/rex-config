@@ -376,6 +376,14 @@ if git -C "$tmp/w" --no-optional-locks show-ref --verify --quiet refs/heads/chor
   fail "the chore/setup branch is gone" "refs/heads/chore/setup still exists"
 fi
 
+# ... and jj at the root names no repo at all: the wrapper's one jj repo lives
+# inside main, so the root is not a jj workspace and has no `default` to park.
+ran=$((ran + 1))
+if ( cd "$tmp/w" && jj --ignore-working-copy workspace root >/dev/null 2>&1 ); then
+  fail "jj at the wrapper root names no repo" \
+    "jj workspace root answered in $tmp/w"
+fi
+
 # 2. main: a git worktree of the root's store AND a colocated jj workspace, named
 #    main, at <wrapper>/main. The wrapper's one jj repo lives inside it, so jj at
 #    the root names no repo at all -- which is why every jj command below takes

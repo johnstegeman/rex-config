@@ -9,11 +9,11 @@
 # SDD workspace (ledger, reports, review packages)
 .superpowers/
 
-# A git wrapper's root is bare, so the beads database beside the checkout is
-# never shown to git; a jj wrapper's root IS a checkout, so it is. jinit's seed
-# ignores both of these, and a repository converted to the jj wrapper needs the
-# same two entries: without .beads/ here, beads' own .beads/.gitignore leaves
-# config.yaml and metadata.json to git, and every jj command snapshots them into
-# the project's history.
+# The root is bare in both wrapper shapes, so the beads database beside the
+# checkouts is never shown to git; .beads/ is defensive here (and is what the init
+# recipes seed into a new repository). .env is the entry that MATTERS: main is a
+# colocated jj workspace, and jj snapshots what is untracked in it -- so without
+# this line an .env is one commit away from being pushed, whatever the root's
+# shape is.
 .beads/
 .env

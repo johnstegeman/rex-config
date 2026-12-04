@@ -166,6 +166,16 @@ function jinit --description "Initialize a new jj wrapper from an empty remote: 
   jj bookmark track main@origin
   or return 1
 
+  # ... and plain git gets the upstream wiring the other three recipes leave: a
+  # `git pull` or `git push` inside main should do the obvious thing without the
+  # person naming the branch first (ginit does it with `git push -u`, gclone and
+  # jclone with --set-upstream-to). It has to sit HERE, after jj's push above: in a
+  # jj wrapper the refs are jj's to write, so refs/remotes/origin/main does not
+  # exist on this side until that push has made it -- and what this step writes is
+  # branch CONFIG (branch.main.remote/merge), not a ref, so no jj rule forbids it.
+  git branch --set-upstream-to=origin/main main
+  or return 1
+
   # 5. beads at the wrapper root: fresh db (prefix = repo name), dolt remote on
   #    the gh repo, initial dolt push. bd init also derives
   #    .beads/config.yaml sync.remote from git origin automatically.
@@ -200,7 +210,11 @@ function jinit --description "Initialize a new jj wrapper from an empty remote: 
   echo "  jj workspace: main at $wrapper/main, beside the bare $wrapper/.git"
   echo "  git remote:   $remote (seed pushed as main, main@origin tracked)"
   echo "  dolt remote:  $dolt_remote (initial bd dolt push done)"
-  echo "next: cd $name/main — new work: ctrl+space>n in Rex, or plain jj:"
+  # the caller is already in main -- this function's own `builtin cd` above put them
+  # there -- so the pointer is at the WORK, not at a cd: `cd $name/main` would name
+  # a path that does not exist from inside main (that line is ginit's, whose recipe
+  # stops at the root).
+  echo "next: new work from here — ctrl+space>n in Rex, or plain jj:"
   echo "      jj workspace add --colocate --name <dir> ../<dir> -r main"
   echo "      each repo has its own beads db (dolt remote = its gh repo);"
   echo "      fresh clones recover issues via 'bd bootstrap' (jclone flow)"

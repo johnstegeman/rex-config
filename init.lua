@@ -193,12 +193,13 @@ end
 -- only .git, so its checkout is the worktree named main beside it, and any
 -- other base is a checkout itself.
 --
--- The exception is the colocated jj wrapper jinit and jclone build: jj's
--- `default` workspace sits at the wrapper root, so the base is a working tree
--- there, and main is the workspace beside it. The listing already names it --
--- the base holds a checkout called main -- and taking it is what puts a new
--- directory INSIDE the wrapper rather than beside it, which is where the
--- wrapper layout puts every checkout it holds.
+-- The other wrapper shape is its own base: a listing probed at a root that is
+-- itself the first record, with main named BELOW it. The jj wrapper jinit and
+-- jclone build used to be that -- jj's `default` workspace at the wrapper root --
+-- and the loop below is what still answers for a wrapper built then, before the
+-- bare root replaced it. Taking <base>/main is what puts a new directory INSIDE
+-- the wrapper rather than beside it, which is where the wrapper layout puts every
+-- checkout it holds.
 function M.main_dir(worktrees, base)
   local first = type(worktrees) == "table" and worktrees[1] or nil
   local beside = tostring(base) .. "/main"
@@ -1283,8 +1284,9 @@ end
 local NO_DATABASE = "no beads database"
 
 -- Whether the project has a beads database, asked from the main worktree: in
--- the wrapper layout the root holds only .git, and main/.beads/redirect is
--- what resolves the database.
+-- the wrapper layout the root holds only .git and the database beside it, and bd
+-- finds <wrapper>/.beads by walking UP from main. Nothing redirects it -- main
+-- carries no .beads of its own, which is what the wrapper tests assert.
 --
 -- Returns true, or false and the reason bd gave: nil when bd ran and reported no
 -- database itself, and a message when bd could not be started or failed.

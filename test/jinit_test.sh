@@ -316,6 +316,14 @@ if [ "$(cat "$REX_ARGS")" != 'window rename main' ]; then
   fail "jinit renames the window to main" "rex got: [$(cat "$REX_ARGS")]"
 fi
 same "jinit leaves the caller in <wrapper>/main" "$(tail -n 1 "$tmp/out")" "$tmp/w/main"
+# ... and its closing summary says where the person already IS: jinit put them in
+# <wrapper>/main, so a `cd <name>/main` line -- ginit's, whose recipe stops at the
+# root -- would name a path that does not exist from there.
+ran=$((ran + 1))
+next_line=$(grep -F 'next:' "$tmp/out")
+case $next_line in
+  '' | *'cd '*) fail "the summary points at the work, not at a cd" "next: [$next_line]" ;;
+esac
 
 # 1. The bare root: the ONE git store, and no working copy at the wrapper at all.
 #    Bare is the point -- nothing the remote tracks is checked out above main for
@@ -376,6 +384,15 @@ case $main_gitfile in
   "gitdir: $tmp/w/.git/worktrees/main" | 'gitdir: ../.git/worktrees/main') ;;
   *) fail "main is the wrapper's own workspace" "main/.git says: [$main_gitfile]" ;;
 esac
+# ... and main is wired to the remote's branch, as ginit, gclone and jclone leave
+# theirs: `git pull` and `git push` inside it do the obvious thing without the
+# person naming the upstream first. jj's tracking of main@origin is a separate
+# thing, asserted below.
+ran=$((ran + 1))
+upstream=$(git -C "$tmp/w/main" --no-optional-locks rev-parse --abbrev-ref 'main@{upstream}' 2>/dev/null)
+if [ "$upstream" != 'origin/main' ]; then
+  fail "main tracks origin/main" "upstream: [$upstream]"
+fi
 
 # 3. The seed commit, read from the REMOTE rather than from the working copy:
 #    "the seed was committed and pushed" is what a fresh clone gets, and it is
