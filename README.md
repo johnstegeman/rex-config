@@ -314,6 +314,72 @@ push it to the remote; `gclone` and `jclone` recover the one already there with
 `bd bootstrap`. Note the argument order: the two `init` recipes take the
 directory first, the two `clone` recipes take the remote first.
 
+### Converting a git wrapper to a jj wrapper
+
+jj is additive over a git repository — `jj git init --colocate` adopts one in
+place — but a *wrapper* is a layout rather than a repository, and the two
+kinds put different things at the wrapper's root. The git wrapper's root holds
+only `.git` and `.beads`, and `main` is the repository's one checkout. The jj
+wrapper's root is jj's `default` workspace, holding the files with `.beads`
+beside them, and `main` is a workspace of it. So the conversion is a rebuild
+from the remote rather than an edit in place: `jclone` into the wrapper's name
+and what comes out is the shape `jinit` builds.
+
+No in-place command does this. `jj git init --colocate` at the wrapper root has
+no working copy to put jj's workspace in — the root is bare — and run inside
+`main` it adopts the *linked worktree* instead: jj says so (`Initialized a new
+colocated jj repo inside a Git worktree`), the wrapper root stays bare, `.jj`
+lives inside a worktree that removing the worktree deletes, and every `jj
+workspace add` is registered as a worktree of the bare repository. It runs, and
+it is not the layout the recipes build.
+
+Three things have to be true first, because the rebuild keeps nothing the remote
+does not have:
+
+1. **The code is pushed.** Every branch with work of its own, and every checkout
+   the wrapper holds besides `main` — a worktree whose branch was never pushed
+   is a directory the rebuild loses along with the repository behind it.
+   `git status` in each, then `git push origin <branch>`.
+2. **The issues are pushed.** The database is not in git: it is `.beads` at the
+   wrapper root, and `bd dolt push` is what puts it on the remote as
+   `refs/dolt/data`. `bd dolt status` is how you see there is nothing left
+   local; the rebuild recovers the database with `bd bootstrap`, which reads
+   exactly that ref.
+3. **`.beads/` and `.env` are in the repository's `.gitignore`.** This is the one
+   that bites, because a git wrapper cannot show you it is missing: there
+   `.beads` sits *beside* the checkout, so git never sees it. In a jj wrapper
+   the root is a checkout, so every jj command snapshots `.beads` — and beads'
+   own `.beads/.gitignore` ignores the database while deliberately leaving
+   `config.yaml` and `metadata.json` to git, so those two are committed into the
+   project's history and pushed with it. `jinit` writes `.beads/` into its seed
+   `.gitignore` for this reason; a repository already past its seed has to say
+   it itself. The workspace directories need no entry: jj leaves a nested
+   workspace alone, which is what `main` in a jj wrapper is.
+
+Then:
+
+```bash
+cd ~/Projects
+jclone git@github.com:you/thing.git thing-jj   # build it beside the old one
+cd thing-jj/main && jj status && bd list      # look at it before you swap
+cd ~/Projects
+mv thing thing-bak
+mv thing-jj thing
+```
+
+`jclone` ends with `rex window rename main`, which is a Rex window's business:
+from a plain shell that one line is the only thing that fails. Renaming first
+and cloning into the name works as well — `git clone` refuses a directory that
+is not empty, so a `jclone` that cannot run leaves the old wrapper where it was.
+
+Nothing that pointed into the old directory follows it across the rename: Rex
+tabs and `ze` entries opened in `thing/main` resolve into `thing-bak`, and they
+are the old repository — close them rather than type in them, and start again
+from `thing/main`. The `-bak` wrapper is still a repository and still a beads
+workspace, which is what makes it worth keeping until the new one has answered:
+`bd list` shows the issues, `jj workspace list` shows `default` and `main`, and
+one `ctrl+space>n` makes a checkout beside `main`. Delete it after that.
+
 ### Installing the recipes
 
 fish looks a function up by file name in `~/.config/fish/functions`, so link the
