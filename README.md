@@ -408,16 +408,18 @@ does not have:
    `refs/dolt/data`. `bd dolt status` is how you see there is nothing left
    local; the rebuild recovers the database with `bd bootstrap`, which reads
    exactly that ref.
-3. **`.beads/` and `.env` are in the repository's `.gitignore`.** This one
-   belongs to the old wrapper rather than the new one: its root is a checkout, so
-   every jj command there snapshots what is untracked, and an `.env` is one
-   commit away from being pushed. `.beads` is worse, because beads' own
-   `.beads/.gitignore` ignores the database while deliberately leaving
-   `config.yaml` and `metadata.json` to git, so those two are committed into the
-   project's history and pushed with it. A repository whose seed predates those
-   entries has to say it itself. The wrapper the rebuild builds needs neither:
-   `.beads` sits beside the checkouts there, and the workspace directories need
-   no entry either, because jj leaves a nested workspace alone.
+3. **`.beads/` and `.env` are in the repository's `.gitignore`.** The old
+   wrapper needs both: its root is a checkout, so every jj command there
+   snapshots what is untracked, and an `.env` is one commit away from being
+   pushed. `.beads` is worse, because beads' own `.beads/.gitignore` ignores the
+   database while deliberately leaving `config.yaml` and `metadata.json` to git,
+   so those two are committed into the project's history and pushed with it. A
+   repository whose seed predates those entries has to say it itself. The
+   wrapper the rebuild builds needs no `.beads/` entry — the database sits
+   beside the checkouts, where no snapshot reaches it — and none for the
+   workspace directories, because jj leaves a nested workspace alone. `.env` it
+   still needs: `main` is a colocated jj workspace there, and jj snapshots what
+   is untracked in it.
 
 Then:
 
@@ -434,18 +436,20 @@ mv thing-jj thing
 from a plain shell that one line is the only thing that fails. Renaming first
 and cloning into the name works as well, and a `jclone` that refuses a directory
 already holding files stops before it makes anything, so the old wrapper is
-where it was. One that stops later — a remote with no `main` branch, a
-`bd bootstrap` that failed — leaves the directory it had made, holding a bare
-`.git` and, after a bootstrap, a `setup` worktree; clear that before trying
-again.
+where it was. One that stops later leaves the directory it had made holding
+part of a wrapper — the bare `.git` always, `.beads` once a bootstrap has run, a
+`setup` worktree if it stopped there, a `main` worktree, and a `chore/setup`
+branch that outlives its worktree — because nothing after the clone is undone.
+Remove the directory before trying again.
 
 Nothing that pointed into the old directory follows it across the rename: Rex
 tabs and `ze` entries opened in `thing/main` resolve into `thing-bak`, and they
 are the old repository — close them rather than type in them, and start again
 from `thing/main`. The `-bak` wrapper is still a repository and still a beads
 workspace, which is what makes it worth keeping until the new one has answered:
-`bd list` shows the issues, and one `ctrl+space>n` makes a checkout beside
-`main`. Delete it after that.
+`bd list` shows the issues, `jj workspace list` shows the old wrapper's
+`default` and `main`, and one `ctrl+space>n` makes a checkout beside `main`.
+Delete it after that.
 
 ### Installing the recipes
 
