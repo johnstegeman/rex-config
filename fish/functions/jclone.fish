@@ -45,9 +45,11 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
   # seeded at all -- the files come from the clone.
   #
   # The remote is assumed to have a `main` branch, the way gclone's does: main is
-  # the worktree this builds and the branch the flow creates from, so a repo whose
-  # default branch is somewhere else stops at the bookmark track below with jj's
-  # own message rather than half a wrapper.
+  # the worktree this builds and the branch the flow creates from. A repo whose
+  # default branch is somewhere else stops right after the bare clone, well before
+  # the setup worktree and before any bootstrap: the message is this function's
+  # own, and what it leaves is a directory holding a bare .git and nothing else --
+  # not a half-built wrapper to clean up by hand.
   #
   # Directories are entered with `builtin cd`, and the directory is made with
   # mkdir rather than `take`: fish's function namespace belongs to the USER, and on
@@ -76,6 +78,16 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
 
   git fetch origin
   or return 1
+
+  # the branch everything below hangs off is main, so a remote without one is
+  # refused HERE -- before the setup worktree and before any bootstrap, so there
+  # is nothing to undo. A bare clone copies the remote's branches to refs/heads,
+  # so this asks the same ref `git worktree add main main` will need.
+  git rev-parse --verify --quiet refs/heads/main >/dev/null
+  or begin
+    echo "jclone: the remote has no main branch" >&2
+    return 1
+  end
 
   git remote set-head origin --auto
   or return 1
@@ -112,6 +124,12 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
   # depend on shell integration, and the path is absolute so it holds from
   # wherever the caller's shell was.
   builtin cd $wrapper/main
+  or return 1
+
+  # wired to the remote's branch while this is still plain git, exactly as gclone
+  # leaves main -- so `git pull` and `git push` in here do the obvious thing. jj's
+  # own tracking of main@origin, set below, is a separate thing.
+  git branch --set-upstream-to=origin/main main
   or return 1
 
   # ... then the colocated jj repo on top of it, in the worktree that is now the

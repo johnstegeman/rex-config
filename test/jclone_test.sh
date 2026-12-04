@@ -72,6 +72,7 @@
 #            whose dolt database was pushed by bd itself, and asserts the issue
 #            that came with it -- the one thing a stand-in cannot prove. Not part
 #            of the default path.
+set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 
@@ -202,7 +203,9 @@ chmod +x "$guards/jws" "$guards/djo" "$guards/wt"
 export PATH=$guards:$PATH
 
 # run_jclone WORKDIR ARGS... ; stdout in $tmp/out, stderr in $tmp/err, and the
-# function's OWN exit status in $status -- which is part of the contract.
+# function's OWN exit status in $status -- which is part of the contract. The
+# last line of $tmp/out is the directory the caller is left in, so where the
+# function ends can be asserted rather than only implied by the window rename.
 #
 # `fish --no-config` because the developer's own config.fish activates mise and
 # rewrites the PATH; the function is sourced by path instead. Its own directory
@@ -213,7 +216,7 @@ run_jclone() {
   local dir=$1
   shift
   ( cd "$dir" && fish --no-config -c \
-    'set -g fish_function_path "$HIJACK" (dirname "$JCLONE_FILE"); source "$JCLONE_FILE"; jclone $argv' \
+    'set -g fish_function_path "$HIJACK" (dirname "$JCLONE_FILE"); source "$JCLONE_FILE"; jclone $argv; set -l r $status; printf "%s\n" $PWD; exit $r' \
     -- "$@" ) </dev/null >"$tmp/out" 2>"$tmp/err"
   status=$?
 }
@@ -394,6 +397,14 @@ ran=$((ran + 1))
 if ! ( cd "$tmp/w/main" && git --no-optional-locks status --porcelain >/dev/null 2>&1 ); then
   fail "git works inside main" "git status failed in $tmp/w/main"
 fi
+# ... and main is wired to the remote's branch while it was still plain git, so
+# `git pull` and `git push` inside it do the obvious thing (gclone's last git
+# step). jj's own tracking of main@origin is a separate thing, asserted below.
+ran=$((ran + 1))
+upstream=$(git -C "$tmp/w/main" --no-optional-locks rev-parse --abbrev-ref 'main@{upstream}' 2>/dev/null)
+if [ "$upstream" != 'origin/main' ]; then
+  fail "main tracks origin/main" "upstream: [$upstream]"
+fi
 
 # 3. The regression this bead is about: nothing the remote tracks is checked out
 #    above main, so a relative `-c ../../vitest.config.ts` cannot bind to a copy of
@@ -498,12 +509,15 @@ if [ "$(grep -c . "$BD_LOG")" -ne 1 ]; then
   fail "jclone runs no other bd command" "bd log: $(tr '\t' ' ' <"$BD_LOG" | paste -sd';' -)"
 fi
 
-# 9. And it ends where gclone ends: the window is titled for the workspace the
-#    person is now in.
+# 9. And it ends where gclone ends: the caller's shell is in <wrapper>/main (the
+#    wrapper root is a directory where every tool refuses, so ending there would
+#    be a worse end than the one the old shape gave), and the window is titled
+#    for the workspace the person is now in.
 ran=$((ran + 1))
 if [ "$(cat "$REX_ARGS")" != 'window rename main' ]; then
   fail "jclone renames the window to main" "rex got: [$(cat "$REX_ARGS")]"
 fi
+same "jclone leaves the caller in <wrapper>/main" "$(tail -n 1 "$tmp/out")" "$tmp/w/main"
 
 # 10. The finished wrapper is one the flow can work in: project_for, run for real
 #    over the directory jclone built, answers the shape the rest of the flow
@@ -538,7 +552,43 @@ if [ -e "$tmp/only" ]; then
   fail "a usage refusal creates nothing" "$tmp/only exists"
 fi
 
-# 12. The opt-in: the same function against the REAL bd, on a fixture whose dolt
+# 12. A remote whose default branch is not main. The branch this builds is main,
+#     so a remote without one is refused -- and refused EARLY: before the setup
+#     worktree, before any bootstrap and before main's worktree, so what is left
+#     is a directory holding a bare .git and nothing else, not a half wrapper.
+master_remote=$tmp/master-remote.git
+master_seed=$tmp/master-seed
+git init -q --bare -b master "$master_remote" || exit 1
+git init -q -b master "$master_seed" || exit 1
+git -C "$master_seed" remote add origin "$master_remote" || exit 1
+printf '# master\n' >"$master_seed/README.md"
+git -C "$master_seed" add . || exit 1
+git -C "$master_seed" -c user.name=t -c user.email=t@t commit -qm 'seed one: README on master' || exit 1
+git -C "$master_seed" push -q -u origin master || exit 1
+
+run_jclone "$tmp" "$master_remote" m
+ran=$((ran + 1))
+if [ "$status" -eq 0 ]; then
+  fail "a remote with no main branch is refused" "exit 0: $(cat "$tmp/out")"
+fi
+ran=$((ran + 1))
+if ! grep -Fq 'jclone: the remote has no main branch' "$tmp/err"; then
+  fail "the refusal says which branch is missing" "$(paste -sd';' - <"$tmp/err")"
+fi
+ran=$((ran + 1))
+if [ -e "$tmp/m/main" ]; then
+  fail "a refused clone leaves no main worktree" "$tmp/m/main exists"
+fi
+ran=$((ran + 1))
+if [ -e "$tmp/m/setup" ] || [ -e "$tmp/m/.beads" ]; then
+  fail "a refused clone bootstraps nothing" "$(ls -A "$tmp/m" 2>&1 | paste -sd' ' -)"
+fi
+ran=$((ran + 1))
+if [ "$(grep -c . "$BD_LOG")" -ne 1 ]; then
+  fail "a refused clone runs no bd command" "bd log: $(tr '\t' ' ' <"$BD_LOG" | paste -sd';' -)"
+fi
+
+# 13. The opt-in: the same function against the REAL bd, on a fixture whose dolt
 #     database was pushed by bd itself. A stand-in cannot prove the recovery, and
 #     this is the only coverage the recovery will ever have -- but it costs
 #     seconds, so it is not in the default path.
