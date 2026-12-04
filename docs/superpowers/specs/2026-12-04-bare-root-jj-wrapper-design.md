@@ -70,7 +70,9 @@ is how both work at once.
 
 ## Non-goals
 
-- Converting an existing wrapper in place. The person re-clones their projects by hand.
+- Converting an existing wrapper **of this flow's old jj shape** in place. The person re-clones their
+  projects by hand. (A git wrapper does convert in place to the new jj shape, because both shapes now
+  hang off a bare root — that is documented, not a new verb, in `README.md`.)
 - Any change to `pmm-iris`. Its relative `-c` is legitimate; the wrapper stops producing a file for
   it to bind to.
 - A warn-only detector ("this repo has workspaces, careful").
@@ -124,14 +126,34 @@ In `jinit`, the seed is pushed by jj: `jj git push --bookmark main` from `main` 
 repo exists, then `jj bookmark track main@origin`. The orphan-worktree seed commit itself is plain
 git, made before any jj repo exists.
 
-**`init.lua` gains one safety net, and nothing else.** At a bare root with `main/.jj`, the flow today
+**The jj repo lives inside `main`.** `<wrapper>/main/.jj/repo` is the one jj repo, its store reaching
+the root's git store through `main/.git`. There is no alternative that keeps the root bare — jj has no
+bare repository, and a `.jj` at the root means a workspace at the root. The consequence is noted in
+both headers and in `README.md`: removing `main`'s worktree (`git worktree remove main`, a
+`git clean -xdf` in `main`) takes the jj repo and every sibling's workspace registration with it.
+Nothing in this change removes a workspace, so nothing has to guard against it yet.
+
+**`jclone` ends with the caller in `<wrapper>/main`.** `gclone` already does (`builtin cd
+$wrapper/main` before the rename), and the new root is a directory where every tool refuses: jj says
+no jj repo, git says bare. The rename to `main` is the last thing either recipe does.
+
+**`init.lua` gains one rule, and it takes two edits.** At a bare root with `main/.jj`, the flow today
 would decide `vcs: git` (no `.jj` here; git says bare) and create new directories with `git worktree
 add` into a repo jj owns. The person starts from inside `main` in practice, so this is a hazard, not
-a daily path: detection answers jj for a bare root whose `main/` carries `.jj`, so the create path
-uses `jj workspace add`. Everything else in `init.lua` — `base_dir`, `main_dir`, the "working tree
-that holds a checkout named `main`" derivation — already answers correctly for this shape: the git
-listing at the root is `bare`, so `base` is the wrapper, `main` is `<wrapper>/main`, and a new
-directory is a sibling.
+a daily path: when the decided root is a bare git repo, detection asks jj **inside `<root>/main`**
+(`jj workspace root`, as a stub-able exec, not a filesystem read) and answers jj when jj names a
+workspace there; the create path then uses `jj workspace add`.
+
+The second edit is forced by the first: `project_for` runs `jj git colocation enable` in the root
+whenever the decided vcs is jj and git could not name a toplevel (`init.lua`'s `git_blind`), and at a
+bare root git exits 128 — so the rule alone would fire a conversion on a directory that is not a jj
+workspace, and jj answers `no jj repo in "."`. The conversion therefore runs only when jj's own
+answer came from the probed directory; the wrapper root is not a jj workspace and there is nothing
+there to colocate.
+
+Everything else in `init.lua` — `base_dir`, `main_dir`, the "working tree that holds a checkout
+named `main`" derivation — already answers correctly for this shape: the git listing at the root is
+`bare`, so `base` is the wrapper, `main` is `<wrapper>/main`, and a new directory is a sibling.
 
 ## What changes, file by file
 
@@ -145,7 +167,15 @@ directory is a sibling.
   normalization and the "bd init did not create `<wrapper>/.beads`" belt-and-suspenders check are
   kept as they are. The closing summary's lines change (no `default` at the root).
 - `fish/functions/gclone.fish`, `fish/functions/ginit.fish` — unchanged, expected.
-- `init.lua` — the one detection rule above, with a comment naming the shape and the hazard.
+
+- `README.md` — its wrapper sections describe the shape this change removes: the `jinit`/`jclone`
+  recipe rows, the git-vs-jj comparison (the jj wrapper's root is `default` holding the files), the
+  "converting a git wrapper to a jj wrapper" section (which argues from the two roots differing — they
+  no longer do, and `cd main && jj git init --colocate && jj workspace rename main` on a `gclone`
+  wrapper produces this shape), and the "`ginit` needs git 2.42, nothing else here does" line, which
+  stops being true once `jinit` seeds through `git worktree add --orphan`.
+- `init.lua` — the detection rule above and the conversion exemption it forces, each with a comment
+  naming the shape and the hazard.
 - `test/jclone_test.sh`, `test/jinit_test.sh` — rewritten assertions (see below).
 - `docs/superpowers/specs/` — this document.
 
@@ -165,7 +195,8 @@ directory is a sibling.
   `main` carries no `.beads`; `bd bootstrap --yes` logged once, at the *setup* worktree the way
   `gclone_test.sh` logs it; no `setup` worktree or `chore/setup` branch left behind.
 - `rex` got `window rename main`; `project_for` on the wrapper root says jj / base = wrapper /
-  main = `<wrapper>/main` / sibling for a new directory.
+  main = `<wrapper>/main` / sibling for a new directory, and asks for no conversion (no
+  `jj git colocation enable`, no notice line).
 - The regression, default path: the fixture remote gains a root `vitest.config.ts` and a workspace
   member `packages/logging` whose `test` script is `vitest run -c ../../vitest.config.ts`. The
   assertions that fail today: `<wrapper>/vitest.config.ts` does not exist, `<wrapper>/package.json`
@@ -191,7 +222,8 @@ and usage cases it already has.
 - Whether `bd init` at a bare root that already holds a colocated jj workspace in `main` still
   derives `sync.remote` from git origin — verify against real `bd`; the `bd init did not create
   <wrapper>/.beads` check stays either way.
-- How the `init.lua` rule is written so it stays a derivation from what detection already read plus
-  a single `test -d <root>/main/.jj`, and which test fixture pins it (`detect_test.lua` /
-  `project_test.lua` have the bare-wrapper shape already).
+- Which fixture pins the `init.lua` rule. `detect_test.lua` and `project_test.lua` are pure Lua over
+  stubbed exec results, so a probe that is an exec (`jj workspace root` run in `<root>/main`) fits
+  them; a filesystem `test -d` would not. `test/shapes_test.sh` builds only the git bare wrapper, so
+  nothing there exercises the jj branch today.
 - Word choice in the two function headers and the summary lines each function prints.
