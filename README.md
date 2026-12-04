@@ -437,9 +437,10 @@ from a plain shell that one line is the only thing that fails. Renaming first
 and cloning into the name works as well, and a `jclone` that refuses a directory
 already holding files stops before it makes anything, so the old wrapper is
 where it was. One that stops later leaves the directory it had made holding
-part of a wrapper — the bare `.git` always, `.beads` once a bootstrap has run, a
-`setup` worktree if it stopped there, a `main` worktree, and a `chore/setup`
-branch that outlives its worktree — because nothing after the clone is undone.
+part of a wrapper — the bare `.git` once the clone has landed, `.beads` if a
+bootstrap got far enough to write it, a `setup` worktree if it stopped there, a
+`main` worktree, and a `chore/setup` branch that outlives its worktree — because
+nothing after the clone is undone.
 Remove the directory before trying again.
 
 Nothing that pointed into the old directory follows it across the rename: Rex

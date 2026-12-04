@@ -607,15 +607,29 @@ check_jj_wrapper() {  # check_jj_wrapper NAME DIR
   wrappers=$((wrappers + 1))
   ran=$((ran + 1))
   probe_project "$wrapper/main"
+  # A probe that never answered is not several wrong answers: without this the
+  # error check below reads an empty file and reports one `got , want jj` per
+  # assertion instead of the crash that caused it.
+  if [ "$probe_status" -ne 0 ]; then
+    fail "$name: project_for answers in main" \
+      "lua exited $probe_status: $(sed -n 1p "$tmp/answer-err")"
+    return
+  fi
   if [ -n "$(answer_field error)" ]; then
     fail "$name: project_for answers in main" "$(answer_field error)"
     return
   fi
   same "$name: vcs in main" "$(answer_field vcs)" jj
+  same "$name: the root is main" "$(answer_field root)" "$wrapper/main"
   same "$name: the base is the wrapper" "$(answer_field base)" "$wrapper"
   same "$name: main is the checkout beside it" "$(answer_field main)" "$wrapper/main"
   ran=$((ran + 1))
   probe_project "$wrapper"
+  if [ "$probe_status" -ne 0 ]; then
+    fail "$name (root): project_for answers" \
+      "lua exited $probe_status: $(sed -n 1p "$tmp/answer-err")"
+    return
+  fi
   if [ -n "$(answer_field error)" ]; then
     fail "$name: the wrapper root is a start point" "$(answer_field error)"
     return

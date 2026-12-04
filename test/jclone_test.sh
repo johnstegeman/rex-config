@@ -321,10 +321,20 @@ git -C "$seed" -c user.name=t -c user.email=t@t commit -qm 'seed one: README' ||
 # root package.json/vitest.config.ts, and a workspace member whose test script
 # names the root config by relative path. In the old shape they were checked out
 # at the wrapper root as well, where a member's `vitest run -c` bound to a copy
-# with no node_modules above it.
-mkdir -p "$seed/packages/logging"
+# with no node_modules above it. The member carries one trivial test of its own,
+# so the opt-in bun pass below proves a suite RUNS and not merely that vitest
+# started: with `passWithNoTests` to lean on, a vitest that found none of the
+# workspace's tests would exit 0 all the same.
+mkdir -p "$seed/packages/logging/test"
+printf "import { expect, test } from 'vitest';\ntest('the fixture member suite runs', () => {\n  expect(true).toBe(true);\n});\n" \
+  >"$seed/packages/logging/test/smoke.test.ts"
 printf '{\n  "name": "fixture-root",\n  "private": true,\n  "workspaces": ["packages/*"],\n  "devDependencies": { "vitest": "^3" }\n}\n' >"$seed/package.json"
-printf "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { include: ['packages/*/test/**/*.test.ts'], passWithNoTests: true } });\n" >"$seed/vitest.config.ts"
+# The include pattern is NOT anchored at the repo root, and that is deliberate:
+# vitest's root is the directory its script runs in (the member's own), so an
+# anchored `packages/*/test/**` matches nothing there -- and `passWithNoTests`
+# then lets the run exit 0 without running a single test. `**/test/**` finds the
+# member's smoke test from the member and from the workspace root alike.
+printf "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { include: ['**/test/**/*.test.ts'], passWithNoTests: true } });\n" >"$seed/vitest.config.ts"
 printf '{\n  "name": "@fixture/logging",\n  "scripts": { "test": "vitest run -c ../../vitest.config.ts" }\n}\n' >"$seed/packages/logging/package.json"
 printf '%s\n' .env .beads/ >"$seed/.gitignore"
 git -C "$seed" add . || exit 1
@@ -585,6 +595,24 @@ same "the refused directory keeps its file" "$(cat "$tmp/taken/keep" 2>/dev/null
 # asked before mkdir and before any cd, as the usage refusal is.
 same "a refusal leaves the caller where it was" "$(tail -n 1 "$tmp/out")" "$tmp"
 
+# ... and the SAME guard refuses a target that is not a directory at all: a file
+# there makes `mkdir -p` fail in its own words, which says nothing about what to
+# do. The refusal is jclone's, it leaves the file alone, and it costs the caller
+# their place no more than the one above does.
+printf 'keep me too\n' >"$tmp/afile"
+run_jclone "$tmp" "$remote" afile
+ran=$((ran + 1))
+if [ "$status" -eq 0 ]; then
+  fail "a target that is a file is refused" "exit 0: $(cat "$tmp/out")"
+fi
+ran=$((ran + 1))
+if ! grep -Fq 'jclone: afile already holds a file, not a directory' "$tmp/err"; then
+  fail "the file refusal is jclone's own" "$(cat "$tmp/err")"
+fi
+same "the refused file is untouched" "$(cat "$tmp/afile" 2>/dev/null)" 'keep me too'
+same "a file refusal leaves the caller where it was" \
+  "$(tail -n 1 "$tmp/out")" "$tmp"
+
 # 13. A bootstrap that fails stops the clone before main is made, so nothing
 #     downstream is built on a wrapper with no database.
 failbin=$tmp/failbin
@@ -621,10 +649,11 @@ fi
 same "a failed bootstrap leaves the bare store and the setup worktree" \
   "$(ls -A "$tmp/fw" | sort | paste -sd' ' -)" '.git setup'
 
-# 14. A remote whose default branch is not main. The branch this builds is main,
-#     so a remote without one is refused -- and refused EARLY: before the setup
-#     worktree, before any bootstrap and before main's worktree, so what is left
-#     is a directory holding a bare .git and nothing else, not a half wrapper.
+# 14. A remote with no `main` branch. The branch this builds is main -- the guard
+#     asks for a branch named main, not for the remote's default -- so a remote
+#     without one is refused, and refused EARLY: before the setup worktree,
+#     before any bootstrap and before main's worktree, so what is left is a
+#     directory holding a bare .git and nothing else, not a half wrapper.
 master_remote=$tmp/master-remote.git
 master_seed=$tmp/master-seed
 git init -q --bare -b master "$master_remote" || exit 1
@@ -657,7 +686,33 @@ if [ "$(grep -c . "$BD_LOG")" -ne 1 ]; then
   fail "a refused clone runs no bd command" "bd log: $(tr '\t' ' ' <"$BD_LOG" | paste -sd';' -)"
 fi
 
-# 15. The opt-in: the same function against the REAL bd, on a fixture whose dolt
+# 15. The permissive half of the same guard: a directory that is already there
+#     and EMPTY is one this recipe fills, so jclone builds the wrapper inside it --
+#     the bare store, main, the db -- rather than refusing or making a second
+#     directory beside it. `mkdir -p` is a no-op on a directory that exists.
+mkdir -p "$tmp/emptied"
+run_jclone "$tmp" "$remote" emptied
+ran=$((ran + 1))
+if [ "$status" -ne 0 ]; then
+  fail "an existing empty directory is filled, not refused" \
+    "exit $status: $(cat "$tmp/err")$(cat "$tmp/out")"
+fi
+same "the wrapper is built inside the empty directory" \
+  "$(ls -A "$tmp/emptied" | sort | paste -sd' ' -)" '.beads .git main'
+ran=$((ran + 1))
+if [ "$(git -C "$tmp/emptied" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != true ]; then
+  fail "the filled directory holds the bare root" \
+    "git says: $(git -C "$tmp/emptied" --no-optional-locks rev-parse --is-bare-repository 2>&1)"
+fi
+ran=$((ran + 1))
+if [ ! -d "$tmp/emptied/main/.jj/repo" ]; then
+  fail "the filled directory holds main, a colocated workspace" \
+    "no $tmp/emptied/main/.jj/repo"
+fi
+same "the filled directory's clone leaves the caller in its main" \
+  "$(tail -n 1 "$tmp/out")" "$tmp/emptied/main"
+
+# 16. The opt-in: the same function against the REAL bd, on a fixture whose dolt
 #     database was pushed by bd itself. A stand-in cannot prove the recovery, and
 #     this is the only coverage the recovery will ever have -- but it costs
 #     seconds, so it is not in the default path.
@@ -716,14 +771,16 @@ else
   printf '(skipping the real-bd pass; REX_TEST_REAL_BD=1 runs it)\n'
 fi
 
-# 16. The opt-in that proves the regression is gone end to end: the member's own
+# 17. The opt-in that proves the regression is gone end to end: the member's own
 #     `test` script, with its relative `-c ../../vitest.config.ts`, run by real
 #     bun inside <wrapper>/main. The assertions above only prove nothing is
 #     checked out above main; this proves the config that script names is the one
-#     inside main, and that vitest resolves from there -- the failure the old
-#     shape produced. Off the default path because it costs a network fetch the
-#     first time (`bun install` resolves vitest from the registry) and a full
-#     install.
+#     inside main, and that vitest resolves from there -- the class of failure the
+#     old shape produced (a member suite loading its config out of a wrapper-root
+#     copy, which had no node_modules under it). The run itself is not the same
+#     run: in the old shape main/vitest.config.ts existed too. Off the default
+#     path because it costs a network fetch the first time (`bun install` resolves
+#     vitest from the registry) and a full install.
 if [ "${REX_TEST_REAL_BUN:-0}" = 1 ]; then
   if ! command -v bun >/dev/null 2>&1; then
     printf 'jclone_test: REX_TEST_REAL_BUN=1 needs bun on PATH\n' >&2
@@ -741,16 +798,25 @@ if [ "${REX_TEST_REAL_BUN:-0}" = 1 ]; then
   ran=$((ran + 1))
   if ! ( cd "$tmp/w/main" && bun install >"$tmp/bun-install" 2>&1 ); then
     fail "bun installs the fixture workspace in main" \
-      "bun install failed in $tmp/w/main: $(sed -n 1p "$tmp/bun-install")"
+      "bun install failed in $tmp/w/main: $(sed -n 1,3p "$tmp/bun-install" | paste -sd' ' -)"
   else
     ran=$((ran + 1))
     if ! ( cd "$tmp/w/main/packages/logging" && bun run test >"$tmp/bun-test" 2>&1 ); then
       fail "a member suite runs inside main" \
         "$(sed -n 1,3p "$tmp/bun-test" | paste -sd' ' -)"
+    else
+      # ... and it ran a TEST, not merely a vitest that found none: the config
+      # sets passWithNoTests, so an exit 0 alone would prove only that vitest
+      # started. This is the line vitest prints for the one test in the member.
+      ran=$((ran + 1))
+      if ! grep -Eq 'Tests[[:space:]]+[1-9][0-9]* passed' "$tmp/bun-test"; then
+        fail "the member suite runs at least one test" \
+          "$(sed -n 1,6p "$tmp/bun-test" | paste -sd' ' -)"
+      fi
     fi
   fi
 else
-  printf '(skipping the real-bun pass; REX_TEST_REAL_BUN=1 runs it, with bun on PATH)\n'
+  printf '(skipping the real-bun pass; REX_TEST_REAL_BUN=1 runs it, with a working bun on PATH)\n'
 fi
 
 if [ "$fails" -ne 0 ]; then

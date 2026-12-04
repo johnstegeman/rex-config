@@ -193,13 +193,18 @@ end
 -- only .git, so its checkout is the worktree named main beside it, and any
 -- other base is a checkout itself.
 --
--- The other wrapper shape is its own base: a listing probed at a root that is
--- itself the first record, with main named BELOW it. The jj wrapper jinit and
--- jclone build used to be that -- jj's `default` workspace at the wrapper root --
--- and the loop below is what still answers for a wrapper built then, before the
--- bare root replaced it. Taking <base>/main is what puts a new directory INSIDE
--- the wrapper rather than beside it, which is where the wrapper layout puts every
--- checkout it holds.
+-- The discriminator is the LISTING's first record, not the base alone: a listing
+-- whose first record is the bare root short-circuits to <base>/main, because
+-- nothing is checked out at a bare root and main is the checkout beside it.
+-- Every other shape is answered by the loop below, which looks for a record AT
+-- <base>/main: a base that is a working tree is itself, unless a checkout named
+-- main sits below it, and then that checkout is where the flow works. That
+-- loop is what still answers for a wrapper built before the bare root replaced
+-- it (jj's `default` workspace holding the clone's files at the wrapper root),
+-- and it is also what answers for a plain repository that happens to hold a
+-- worktree called main. Taking <base>/main there is what puts a new directory
+-- INSIDE the wrapper rather than beside it, which is where the wrapper layout
+-- puts every checkout it holds.
 function M.main_dir(worktrees, base)
   local first = type(worktrees) == "table" and worktrees[1] or nil
   local beside = tostring(base) .. "/main"

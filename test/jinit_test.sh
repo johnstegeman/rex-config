@@ -362,7 +362,6 @@ fi
 #    The archived plan's own assertions are dropped with the shape it asserted:
 #    there is no `jws` to run, so nothing asserts its calls, and no hook
 #    configuration is written, so nothing asserts one.
-ran=$((ran + 1))
 spaces=$(ws_list "$tmp/w/main")
 same "jj lists exactly one workspace" "$(printf '%s\n' "$spaces" | grep -c .)" 1
 ran=$((ran + 1))
@@ -370,11 +369,23 @@ if ! grep -Fxq "$(printf 'main\t%s' "$tmp/w/main")" <<<"$spaces"; then
   fail "main is a jj workspace named main" \
     "jj workspace list: [$(tr '\t' ' ' <<<"$spaces" | paste -sd';' -)]"
 fi
-# ... and colocation is real from git's side too: the bare root is not a work
-# tree, so `git status` in main is what a person's plain git calls work.
+# ... and jj names no repository at the wrapper root: the wrapper's one jj repo
+# lives inside main, so the root is not a workspace and has nothing of jj's to
+# answer with. This is jclone_test.sh's assertion, for the wrapper jinit builds.
 ran=$((ran + 1))
-if ! ( cd "$tmp/w/main" && git --no-optional-locks status --porcelain >/dev/null 2>&1 ); then
-  fail "git works inside main" "git status failed in $tmp/w/main"
+if ( cd "$tmp/w" && jj --ignore-working-copy workspace root >/dev/null 2>&1 ); then
+  fail "jj at the wrapper root names no repo" "jj workspace root answered in $tmp/w"
+fi
+# ... and colocation is real from git's side too: the bare root is not a work
+# tree, so `git status` in main is what a person's plain git calls work. Empty
+# output, not just exit 0: a dirty tree exits 0 too, and a seed that left a
+# stray file behind would pass the exit-status form of this check.
+ran=$((ran + 1))
+main_porcelain=$( cd "$tmp/w/main" && git --no-optional-locks status --porcelain 2>&1 )
+main_status=$?
+if [ "$main_status" -ne 0 ] || [ -n "$main_porcelain" ]; then
+  fail "git works inside main" \
+    "git status in $tmp/w/main exited $main_status and said: [$(paste -sd';' - <<<"$main_porcelain")]"
 fi
 # jj writes this gitfile relative to the workspace; git writes it absolute. Both
 # are the same answer, and either one names the wrapper's .git/worktrees entry.
@@ -472,6 +483,13 @@ ran=$((ran + 1))
 wrapper_config=$(cat "$tmp/w/.beads/config.yaml" 2>/dev/null)
 if ! grep -Eq "^[[:space:]]*remote:[[:space:]]*\"?$remote\"?[[:space:]]*$" <<<"$wrapper_config"; then
   fail "the wrapper's beads config names the git remote as its sync remote" "[$wrapper_config]"
+fi
+# ... and the database is named, as jclone_test.sh asserts about the recovered
+# one: the flow's dolt remote is the one that names `beads`, so a metadata.json
+# naming another database is a wrapper whose later pushes go somewhere else.
+ran=$((ran + 1))
+if ! grep -Fq '"dolt_database": "beads"' "$tmp/w/.beads/metadata.json" 2>/dev/null; then
+  fail "the minted database is named beads" "$(cat "$tmp/w/.beads/metadata.json" 2>&1)"
 fi
 ran=$((ran + 1))
 beads_mode=$(ls -ld "$tmp/w/.beads" 2>/dev/null | cut -c1-10)

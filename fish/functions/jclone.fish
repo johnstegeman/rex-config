@@ -55,6 +55,9 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
   # one that already holds something is refused. `git clone --bare` accepts a
   # non-empty directory and says nothing, so nothing below would notice -- the
   # recipe would build a wrapper around whatever was already there, files and all.
+  # A target that is a FILE is refused by the same guard, before mkdir: `mkdir -p`
+  # fails on it with words about mkdir, and a person who mistyped a file name for
+  # a directory should read what this function has to say instead.
   #
   # Directories are entered with `builtin cd`, and the directory is made with
   # mkdir rather than `take`: fish's function namespace belongs to the USER, and on
@@ -66,18 +69,31 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
     return 1
   end
 
+  # A target that is a FILE is refused by this function's own words rather than by
+  # mkdir's: `mkdir -p` fails on a path that already holds a file, and the person
+  # who mistyped a file name for a directory gets one line that says what to do.
+  # Asked here, with the refusal below, so a refused run creates nothing and moves
+  # nobody.
+  if test -e $argv[2]; and not test -d $argv[2]
+    echo "jclone: $argv[2] already holds a file, not a directory; clone into a new directory" >&2
+    return 1
+  end
   # A directory that already holds something is not one this recipe fills: it
   # builds a wrapper around whatever is there, and `git clone --bare` would accept
   # it and say nothing. Asked before mkdir and before any cd, so a refusal creates
   # nothing and leaves the caller's shell where it was.
-  if test -d $argv[2]; and test (count (command ls -A $argv[2])) -gt 0
+  #
+  # `--` before the directory in every command that takes options and could read a
+  # name like `-x` as one: the target is a path a person typed, and a directory
+  # called -x is a directory.
+  if test -d $argv[2]; and test (count (command ls -A -- $argv[2])) -gt 0
     echo "jclone: $argv[2] already holds files; clone into a new directory" >&2
     return 1
   end
 
-  mkdir -p $argv[2]
+  mkdir -p -- $argv[2]
   or return 1
-  builtin cd $argv[2]
+  builtin cd -- $argv[2]
   or return 1
 
   set -l wrapper (pwd)
