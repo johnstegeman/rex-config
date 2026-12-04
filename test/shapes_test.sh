@@ -653,6 +653,66 @@ else
   check_jj_wrapper jj-wrapper "$jj_wrapper"
 fi
 
+# THE CREATE, which no shape above asks: detection is asked about a wrapper the
+# shape builds, but nothing runs the words the flow itself runs to add a sibling
+# workspace -- `jj workspace add --colocate --name <name> <path> -r <ref>`, and
+# then `jj bookmark create <branch> -r @` inside it. A jj that changed what
+# colocation inside a worktree does would break every create in the flow with
+# each shape assertion above still green, so the create is run here, against the
+# shape built above, and the sibling it makes is asked about both ways: git's
+# registration and jj's, which is what the flow and the person each read.
+#
+# The words are the flow's, copied from init.lua's create_worktree and
+# name_branch -- this file is a contract with jj, not with init.lua, so it
+# spells them rather than loading them.
+create_jj_sibling() {  # create_jj_sibling WRAPPER NAME REF
+  local wrapper=$1 name=$2 ref=$3
+  ( cd "$wrapper/main" || exit 1
+    jj workspace add --colocate --name "$name" "$wrapper/$name" -r "$ref" || exit 1
+    cd "$wrapper/$name" || exit 1
+    jj bookmark create "$name" -r @ ) \
+    >>"$tmp/create-out" 2>>"$tmp/create-err"
+}
+
+sibling=$jj_wrapper/feat-x
+ran=$((ran + 1))
+if ! create_jj_sibling "$jj_wrapper" feat-x main; then
+  fail "the flow's create adds a sibling workspace" "$(sed -n 1p "$tmp/create-err")"
+else
+  # git's registration: the new workspace is a worktree of the wrapper's one
+  # store, beside main -- which is what `git worktree list` in a jj wrapper has
+  # to show, and what the flow's own project_for reads next time.
+  ran=$((ran + 1))
+  created_worktrees=$(git -C "$jj_wrapper" --no-optional-locks worktree list --porcelain 2>/dev/null)
+  if ! grep -Fxq "worktree $sibling" <<<"$created_worktrees"; then
+    fail "the created sibling is a registered worktree" "$created_worktrees"
+  fi
+  # jj's registration: the workspace is named for the branch, and main is still
+  # there beside it. Both are asked by name, because a workspace list that added
+  # the sibling and lost main would read as a success to any count.
+  ran=$((ran + 1))
+  created_workspaces=$(jj --ignore-working-copy --repository "$jj_wrapper/main" \
+    workspace list -T 'name ++ "\n"' 2>/dev/null)
+  if ! grep -Fxq 'feat-x' <<<"$created_workspaces"; then
+    fail "the created sibling is a jj workspace" "workspaces: [$(printf '%s' "$created_workspaces" | paste -sd' ' -)]"
+  fi
+  ran=$((ran + 1))
+  if ! grep -Fxq 'main' <<<"$created_workspaces"; then
+    fail "adding a sibling keeps main a workspace" "workspaces: [$(printf '%s' "$created_workspaces" | paste -sd' ' -)]"
+  fi
+  # ... and the sibling the create made is a checkout a person can work in: the
+  # files came with it, so the flow's next step has something to start from.
+  ran=$((ran + 1))
+  if [ ! -f "$sibling/README.md" ]; then
+    fail "the created sibling holds the base commit's files" "no $sibling/README.md"
+  fi
+fi
+
+# What the create said is kept in $tmp/create-out and $tmp/create-err rather
+# than left on this file's stderr, so a create that worked leaves nothing
+# behind, the way every build above does. A failure reads the first line of
+# it, which is jj's own reason.
+
 if [ "$shapes" -eq 0 ]; then
   fail "the fixture declares its shapes" "no shape record was read from $FIXTURE"
 fi

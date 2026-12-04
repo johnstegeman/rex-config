@@ -18,15 +18,41 @@ function gclone --description "Clone an existing repo into the wrapper layout: b
   # mkdir rather than `take`: fish's function namespace belongs to the USER, and on
   # this machine `cd` is a `ze` jumper -- `cd main` lands in whatever ze thinks you
   # meant (~/Projects/_pmm/pmm-iris/main, say), not the sibling directory.
+  #
+  # The directory is the recipe's to fill, exactly as it is jclone's: mkdir makes
+  # it when it is not there, and one that already holds something is refused.
+  # `git clone --bare` accepts a NON-empty directory and says nothing, so nothing
+  # below would notice -- the recipe would build a wrapper around whatever was
+  # already there, files and all. A target that is a FILE is refused by the same
+  # guard, before mkdir: `mkdir -p` fails on it with words about mkdir, and a
+  # person who mistyped a file name for a directory should read what this function
+  # has to say instead. The two twins carry one guard because they take the same
+  # line from the same person.
 
   if test (count $argv) -ne 2
     echo "usage: gclone <git-remote-uri> <directory>" >&2
     return 1
   end
 
-  mkdir -p $argv[2]
+  # Asked here, beside the usage refusal and before mkdir or any cd, so a refused
+  # run creates nothing and moves nobody. jclone's guard, word for word: the two
+  # recipes fill a directory the same way, and refuse one the same way.
+  if test -e $argv[2]; and not test -d $argv[2]
+    echo "gclone: $argv[2] already holds a file, not a directory; clone into a new directory" >&2
+    return 1
+  end
+  #
+  # `--` before the directory in every command that takes options and could read a
+  # name like `-x` as one: the target is a path a person typed, and a directory
+  # called -x is a directory.
+  if test -d $argv[2]; and test (count (command ls -A -- $argv[2])) -gt 0
+    echo "gclone: $argv[2] already holds files; clone into a new directory" >&2
+    return 1
+  end
+
+  mkdir -p -- $argv[2]
   or return 1
-  builtin cd $argv[2]
+  builtin cd -- $argv[2]
   or return 1
 
   set -l wrapper (pwd)

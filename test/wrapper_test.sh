@@ -650,28 +650,48 @@ fi
 # signal, and an agent that catches it and exits cleanly.
 #
 # Bash's job control puts the run in its own process group, exactly as a
-# terminal does, so the INT can be sent to the group; the agent touches $tmp/ready
-# once it is running, so the signal arrives while it is.
-interrupt_run() {
+# terminal does, so the INT can be sent to the group; the agent touches its
+# READY file once it is running, so the signal arrives while it is.
+#
+# Every file is named after the directory the run creates, so each case owns its
+# own READY, GOT_INT and failure note: two cases sharing one $tmp/ready is how a
+# wait passes on a file the case before it wrote, and the signal then lands in a
+# run that never came up -- inside the window where the wrapper holds INT off,
+# where it is lost for the agent too and a trapping agent loops forever. Both
+# waits below are bounded as well, so a signal that goes missing fails this file
+# by name instead of hanging it.
+interrupt_run() {  # interrupt_run AGENT DEST [AGENT ARGS...]
   local agent_name=$1 dest=$2
   shift 2
+  local ready=$dest.ready got_int=$dest.got-int no_group=$dest.no-group
   rm -rf -- "$dest"
-  rm -f "$tmp/ready" "$tmp/got-int" "$tmp/no-group"
+  rm -f "$ready" "$got_int" "$no_group"
   (
     cd "$start" || exit 1
     set -m
     PATH=${WRAPPER_PATH:-$bin:$PATH}
     SHELL=$tmp/shell
     GIT_WORDS=$tmp/git-words GIT_ENV=$tmp/git-env GIT_EXIT=0
-    READY=$tmp/ready GOT_INT=$tmp/got-int
+    READY=$ready GOT_INT=$got_int
     export PATH SHELL GIT_WORDS GIT_ENV GIT_EXIT READY GOT_INT
     "${RUN_SHELL:-$sh_bin}" -c "$script" sh \
       feat/x1 git feat-x1 "" "" "$dest" create "$agent_name" "$@" &
     local child=$! waited=0
-    while [ ! -e "$tmp/ready" ] && [ "$waited" -lt 100 ]; do
+    while [ ! -e "$ready" ] && [ "$waited" -lt 100 ]; do
       sleep 0.1
       waited=$((waited + 1))
     done
+    # A run that never came up is not one to signal: the agent has not installed
+    # its own trap yet, so an INT sent now is the one that goes missing. Said by
+    # name, and taken down, so what follows reads as the failure it is rather
+    # than as a run that quietly did something else.
+    if [ ! -e "$ready" ]; then
+      printf 'the agent never came up: no %s %ss after the run started\n' \
+        "$ready" "$((waited / 10))" >"$no_group"
+      kill -9 -"$child" 2>/dev/null || kill -9 "$child" 2>/dev/null
+      wait "$child" 2>/dev/null
+      exit 1
+    fi
     # The signal has to reach the whole group, the way a terminal's ^C does.
     # Signalling only the process is no longer a workable fallback -- the
     # wrapper ignores INT, so the run would sit here until the agent's sleep
@@ -679,7 +699,24 @@ interrupt_run() {
     # signalled means `set -m` did not take, and the run says so by name.
     if ! kill -INT -"$child" 2>/dev/null; then
       printf 'kill -INT -%s failed: set -m did not put the run in its own process group\n' \
-        "$child" >"$tmp/no-group"
+        "$child" >"$no_group"
+      exit 1
+    fi
+    # One ^C, and then a bounded wait for the run to end. The wrapper holds INT
+    # off for exactly the length of the agent's run, so a signal that arrived in
+    # the wrong instant is lost, and the agent that meant to catch it is the one
+    # that never ends. Waiting here without a bound is a suite that hangs; the
+    # loop below turns that into a named failure and a run that is really dead.
+    local ended=0
+    while kill -0 "$child" 2>/dev/null && [ "$ended" -lt 100 ]; do
+      sleep 0.1
+      ended=$((ended + 1))
+    done
+    if kill -0 "$child" 2>/dev/null; then
+      printf 'the ^C never ended the run: still alive %ss after the signal\n' \
+        "$((ended / 10))" >"$no_group"
+      kill -9 -"$child" 2>/dev/null || kill -9 "$child" 2>/dev/null
+      wait "$child" 2>/dev/null
       exit 1
     fi
     wait "$child"
@@ -689,16 +726,16 @@ interrupt_run() {
 
 # The run, plus its own precondition: an INT that never reached the group would
 # leave the assertions below to fail for whatever the missing signal caused --
-# or, worse, to pass because the run finished some other way -- so the delivery
-# is asserted by name before they look at the result.
+# or, to pass because the run finished some other way -- so the delivery is
+# asserted by name before they look at the result.
 interrupt() {
   local agent_name=$1 dest=$2
   shift 2
   interrupt_run "$agent_name" "$dest" "$@"
   ran=$((ran + 1))
-  if [ -e "$tmp/no-group" ]; then
+  if [ -e "$dest.no-group" ]; then
     fail "the ^C reaches the whole process group ($agent_name, ${RUN_SHELL:-$sh_bin})" \
-      "$(cat "$tmp/no-group")"
+      "$(cat "$dest.no-group")"
   fi
 }
 
@@ -716,7 +753,7 @@ for run_shell in $shells; do
   dest=$tmp/int-trapping-$shell_name
   ran=$((ran + 1))
   RUN_SHELL=$run_shell interrupt agent-trapping "$dest" "/brainstorming"
-  if [ ! -e "$tmp/got-int" ]; then
+  if [ ! -e "$dest.got-int" ]; then
     fail "the ^C reaches the agent itself ($shell_name)" \
       "exit $status: output: $(cat "$tmp/out") stderr: $(cat "$tmp/err")"
   fi
