@@ -1185,6 +1185,11 @@ function M.project_for(cwd)
   end
   local root = state ~= nil and state.root or cwd
   local bare_root = state == nil
+  -- The answer both probes gave, held in a local of its own: the bare-root rule
+  -- below is the one place that revises it, and it must not revise it through a
+  -- synthesized state -- the colocation block above is keyed on a real state, so
+  -- nothing is converted on the strength of what the checkout beside a bare root is.
+  local vcs = state ~= nil and state.vcs or "git"
 
   local notices = {}
   -- A git that did not run (127) or did not answer (124) never saw this checkout,
@@ -1228,6 +1233,15 @@ function M.project_for(cwd)
     -- The listing's own first record is the root here, because the probe that
     -- would have named one refused: at a bare root the two are the same directory.
     root = first.path
+    -- A jj wrapper keeps its jj repo inside main, so the root's own probes answer
+    -- nothing of jj's: the directory is a bare repository, and that is all git can
+    -- say about it. One probe in the checkout beside it is what tells a jj wrapper
+    -- from a git one. Without it this directory reads as a git project, and a new
+    -- directory would be made with git worktree add in a repository jj owns.
+    local inner = run_in_shell("jj workspace root", root .. "/main")
+    if probe_root(inner) ~= nil then
+      vcs = "jj"
+    end
   end
   local base = M.base_dir(worktrees, root)
 
@@ -1249,7 +1263,7 @@ function M.project_for(cwd)
   end
 
   return {
-    vcs = state ~= nil and state.vcs or "git",
+    vcs = vcs,
     root = root,
     base = base,
     main = M.main_dir(worktrees, base),
