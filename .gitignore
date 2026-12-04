@@ -8,3 +8,12 @@
 
 # SDD workspace (ledger, reports, review packages)
 .superpowers/
+
+# A git wrapper's root is bare, so the beads database beside the checkout is
+# never shown to git; a jj wrapper's root IS a checkout, so it is. jinit's seed
+# ignores both of these, and a repository converted to the jj wrapper needs the
+# same two entries: without .beads/ here, beads' own .beads/.gitignore leaves
+# config.yaml and metadata.json to git, and every jj command snapshots them into
+# the project's history.
+.beads/
+.env
