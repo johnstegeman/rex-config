@@ -537,6 +537,9 @@ eq("the bare root's listing is read at the root", call_with(stub, GIT_LISTING).c
   "/x/pmm-iris")
 eq("jj is asked inside main to tell a jj wrapper from a git one",
   (calls_for(stub, JJ_PROBE)[2] or {}).cwd, "/x/pmm-iris/main")
+-- ... and exactly twice, so the index above is not a guess: a third probe would
+-- make [2] mean something else, and a wrapper is asked in main only once.
+eq("a wrapper root is probed exactly twice", #calls_for(stub, JJ_PROBE), 2)
 -- A jj that ran, exited 0 and named no root is a refusal of its own, and it is
 -- not the wrapper's bare root: jj said this directory is its and named nothing,
 -- so the listing is never read on its behalf. The refusal is vcs_state's, so the

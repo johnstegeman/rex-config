@@ -331,9 +331,12 @@ printf "import { expect, test } from 'vitest';\ntest('the fixture member suite r
 printf '{\n  "name": "fixture-root",\n  "private": true,\n  "workspaces": ["packages/*"],\n  "devDependencies": { "vitest": "^3" }\n}\n' >"$seed/package.json"
 # The include pattern is NOT anchored at the repo root, and that is deliberate:
 # vitest's root is the directory its script runs in (the member's own), so an
-# anchored `packages/*/test/**` matches nothing there -- and `passWithNoTests`
-# then lets the run exit 0 without running a single test. `**/test/**` finds the
-# member's smoke test from the member and from the workspace root alike.
+# anchored `packages/*/test/**` would match nothing there and the run would
+# report no tests. `**/test/**` finds the member's smoke test from the member and
+# from the workspace root alike. `passWithNoTests` stays because the fixture
+# mirrors a permissive real config, not because this run needs it -- the "Tests N
+# passed" assertion in the opt-in pass is what stops a run that found no tests
+# from passing.
 printf "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { include: ['**/test/**/*.test.ts'], passWithNoTests: true } });\n" >"$seed/vitest.config.ts"
 printf '{\n  "name": "@fixture/logging",\n  "scripts": { "test": "vitest run -c ../../vitest.config.ts" }\n}\n' >"$seed/packages/logging/package.json"
 printf '%s\n' .env .beads/ >"$seed/.gitignore"
@@ -414,10 +417,15 @@ case $main_gitfile in
   *) fail "main is the wrapper's own worktree" "main/.git says: [$main_gitfile]" ;;
 esac
 # ... and colocation is real from git's side too: the bare root is not a work
-# tree, so `git status` in main is what a person's plain git calls work.
+# tree, so `git status` in main is what a person's plain git calls work. Empty
+# output, not just exit 0: a dirty tree exits 0 too, and a seed that left a
+# stray file behind would pass the exit-status form of this check.
 ran=$((ran + 1))
-if ! ( cd "$tmp/w/main" && git --no-optional-locks status --porcelain >/dev/null 2>&1 ); then
-  fail "git works inside main" "git status failed in $tmp/w/main"
+main_porcelain=$( cd "$tmp/w/main" && git --no-optional-locks status --porcelain 2>&1 )
+main_status=$?
+if [ "$main_status" -ne 0 ] || [ -n "$main_porcelain" ]; then
+  fail "git works inside main" \
+    "git status in $tmp/w/main exited $main_status and said: [$(paste -sd';' - <<<"$main_porcelain")]"
 fi
 # ... and main is wired to the remote's branch while it was still plain git, so
 # `git pull` and `git push` inside it do the obvious thing (gclone's last git
@@ -677,10 +685,11 @@ ran=$((ran + 1))
 if [ -e "$tmp/m/main" ]; then
   fail "a refused clone leaves no main worktree" "$tmp/m/main exists"
 fi
-ran=$((ran + 1))
-if [ -e "$tmp/m/setup" ] || [ -e "$tmp/m/.beads" ]; then
-  fail "a refused clone bootstraps nothing" "$(ls -A "$tmp/m" 2>&1 | paste -sd' ' -)"
-fi
+# The whole listing, not just the absence of the two things this case names: the
+# claim is that a refused clone leaves a directory holding a bare .git and
+# nothing else.
+same "a refused clone leaves a bare .git and nothing else" \
+  "$(ls -A "$tmp/m" | sort | paste -sd' ' -)" '.git'
 ran=$((ran + 1))
 if [ "$(grep -c . "$BD_LOG")" -ne 1 ]; then
   fail "a refused clone runs no bd command" "bd log: $(tr '\t' ' ' <"$BD_LOG" | paste -sd';' -)"

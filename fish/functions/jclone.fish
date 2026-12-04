@@ -45,11 +45,13 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
   # seeded at all -- the files come from the clone.
   #
   # The remote is assumed to have a `main` branch, the way gclone's does: main is
-  # the worktree this builds and the branch the flow creates from. A repo whose
-  # default branch is somewhere else stops once the bare clone and its own config
-  # and fetch are done, and well before the setup worktree and any bootstrap: the
-  # message is this function's own, and what it leaves is a directory holding a
-  # bare .git and nothing else -- not a half-built wrapper to clean up by hand.
+  # the worktree this builds and the branch the flow creates from. A repo with no
+  # `main` branch stops once the bare clone and its own config and fetch are done,
+  # and well before the setup worktree and any bootstrap: the message is this
+  # function's own, and what it leaves is a directory holding a bare .git and
+  # nothing else -- not a half-built wrapper to clean up by hand. The guard asks
+  # for a branch named main, not for the remote's default: a remote that defaults
+  # to `develop` and also carries `main` is not stopped here.
   #
   # The directory is the recipe's to fill: mkdir makes it when it is not there, and
   # one that already holds something is refused. `git clone --bare` accepts a
@@ -69,11 +71,8 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
     return 1
   end
 
-  # A target that is a FILE is refused by this function's own words rather than by
-  # mkdir's: `mkdir -p` fails on a path that already holds a file, and the person
-  # who mistyped a file name for a directory gets one line that says what to do.
-  # Asked here, with the refusal below, so a refused run creates nothing and moves
-  # nobody.
+  # Asked here, beside the directory refusal and before mkdir or any cd, so a
+  # refused run creates nothing and moves nobody.
   if test -e $argv[2]; and not test -d $argv[2]
     echo "jclone: $argv[2] already holds a file, not a directory; clone into a new directory" >&2
     return 1
