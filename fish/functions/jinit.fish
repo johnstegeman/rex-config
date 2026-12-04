@@ -109,6 +109,16 @@ function jinit --description "Initialize a new jj wrapper from an empty remote: 
   #    has none. The branch is then promoted to main, so the commit main will hold
   #    is the seed and nothing else -- the wrapper directory (main/, .beads/) is
   #    never committed, because .beads/ is in the .gitignore this step writes.
+  #
+  #    The same seed ginit writes, step for step, and duplicated on purpose: each
+  #    recipe is one file a person links into ~/.config/fish/functions on its own
+  #    (the README's install step), so a shared helper would be a fifth file to
+  #    install -- under a name that is not a command anybody types, in a namespace
+  #    fish autoloads by filename. Two copies that say the same thing are cheaper
+  #    to read than a helper neither recipe can be read without, and cheaper than
+  #    an install step that can be missed. Change the seed here and change ginit's
+  #    step 2 with it; ginit's copy carries the same note. jinit's own `or return
+  #    1` guards are the only difference between the two.
   git worktree add --orphan -b chore/setup $wrapper/setup
   or return 1
   builtin cd setup

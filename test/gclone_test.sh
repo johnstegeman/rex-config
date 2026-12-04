@@ -166,11 +166,17 @@ export PATH=$guards:$PATH
 # found where it is installed. stdin is /dev/null
 # because bd detects a non-TTY and takes its non-interactive defaults; a pane with
 # nobody at the keyboard is that case too.
+#
+# The last line of $tmp/out is the caller's own directory, printed after the
+# function returns: gclone's refusals say nothing on stdout, so without it a
+# refused run that also lost the caller's place would pass every stderr
+# assertion below. The status the printf could have overwritten is kept aside
+# first, because it is the contract.
 run_gclone() {
   local dir=$1
   shift
   ( cd "$dir" && fish --no-config -c \
-    'set -g fish_function_path "$HIJACK" (dirname "$GCLONE_FILE"); source "$GCLONE_FILE"; gclone $argv' \
+    'set -g fish_function_path "$HIJACK" (dirname "$GCLONE_FILE"); source "$GCLONE_FILE"; gclone $argv; set -l r $status; printf "%s\n" $PWD; exit $r' \
     -- "$@" ) </dev/null >"$tmp/out" 2>"$tmp/err"
   status=$?
 }
@@ -357,7 +363,66 @@ if [ -e "$tmp/only" ]; then
   fail "a usage refusal creates nothing" "$tmp/only exists"
 fi
 
-# 9. The opt-in: the same function against the REAL bd, on a fixture whose dolt
+# 9. A target directory that already holds something is refused, and what was
+#    there is untouched: `git clone --bare` accepts a NON-empty directory and
+#    says nothing, so nothing further down would notice -- gclone would build a
+#    wrapper around whatever was already there. The guard is jclone's, word for
+#    word, because the two twins take the same mistyped line and must refuse it
+#    the same way.
+mkdir -p "$tmp/taken"
+printf 'keep me\n' >"$tmp/taken/keep"
+run_gclone "$tmp" "$remote" taken
+ran=$((ran + 1))
+if [ "$status" -eq 0 ]; then
+  fail "a directory with files in it is refused" "exit 0: $(cat "$tmp/out")"
+fi
+# ... because gclone's own refusal is what stopped it, not something earlier: a
+# run that failed for another reason would leave the failure above unpinned.
+ran=$((ran + 1))
+if ! grep -Fq 'gclone: taken already holds files; clone into a new directory' "$tmp/err"; then
+  fail "the refusal is gclone's own" "$(cat "$tmp/err")"
+fi
+ran=$((ran + 1))
+if [ "$(cat "$tmp/taken/keep" 2>/dev/null)" != 'keep me' ]; then
+  fail "the refused directory keeps its file" "$(cat "$tmp/taken/keep" 2>/dev/null)"
+fi
+# ... and it was refused before anything was built there: no bare .git, no main,
+# no recovered beads. The guard runs before mkdir and before any cd, as the
+# usage refusal does.
+ran=$((ran + 1))
+if [ -e "$tmp/taken/.git" ] || [ -e "$tmp/taken/main" ] || [ -e "$tmp/taken/.beads" ]; then
+  fail "a refused directory gets no wrapper" "$(command ls -A "$tmp/taken" | tr '\n' ' ')"
+fi
+# ... and the refusal cost the caller nothing, not even their place.
+ran=$((ran + 1))
+if [ "$(tail -n 1 "$tmp/out")" != "$tmp" ]; then
+  fail "a refusal leaves the caller where it was" "ended in: $(tail -n 1 "$tmp/out")"
+fi
+
+# ... and the SAME guard refuses a target that is not a directory at all: a file
+# there makes `mkdir -p` fail in its own words, which says nothing about what to
+# do. The refusal is gclone's, it leaves the file alone, and it costs the caller
+# their place no more than the one above does.
+printf 'keep me too\n' >"$tmp/afile"
+run_gclone "$tmp" "$remote" afile
+ran=$((ran + 1))
+if [ "$status" -eq 0 ]; then
+  fail "a target that is a file is refused" "exit 0: $(cat "$tmp/out")"
+fi
+ran=$((ran + 1))
+if ! grep -Fq 'gclone: afile already holds a file, not a directory' "$tmp/err"; then
+  fail "the file refusal is gclone's own" "$(cat "$tmp/err")"
+fi
+ran=$((ran + 1))
+if [ "$(cat "$tmp/afile" 2>/dev/null)" != 'keep me too' ]; then
+  fail "the refused file is untouched" "$(cat "$tmp/afile" 2>/dev/null)"
+fi
+ran=$((ran + 1))
+if [ "$(tail -n 1 "$tmp/out")" != "$tmp" ]; then
+  fail "a file refusal leaves the caller where it was" "ended in: $(tail -n 1 "$tmp/out")"
+fi
+
+# 10. The opt-in: the same function against the REAL bd, on a fixture whose dolt
 #    database was pushed by bd itself. A stand-in cannot prove the recovery, and
 #    this is the only coverage the recovery will ever have -- but it costs
 #    seconds, so it is not in the default path.

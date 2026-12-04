@@ -67,7 +67,16 @@ function ginit --description "Initialize a new beads repo wrapper from an empty 
   git -C .git remote add origin $remote
   or return 1
 
-  # 2. seed commit on an orphan worktree (needs git >= 2.42)
+  # 2. seed commit on an orphan worktree (needs git >= 2.42).
+  #
+  #    The same seed jinit writes, step for step, and duplicated on purpose. Each
+  #    recipe is one file a person links into ~/.config/fish/functions on its own
+  #    (the README's install step), so a shared helper would be a fifth file to
+  #    install -- under a name that is not a command anybody types, in a namespace
+  #    fish autoloads by filename. Two copies that say the same thing are cheaper
+  #    to read than a helper neither recipe can be read without, and cheaper than
+  #    an install step that can be missed. Change the seed here and change jinit's
+  #    step 2 with it; jinit's copy carries the same note.
   git worktree add --orphan -b chore/setup $wrapper/setup
   or return 1
   builtin cd setup
