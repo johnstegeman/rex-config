@@ -51,6 +51,11 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
   # own, and what it leaves is a directory holding a bare .git and nothing else --
   # not a half-built wrapper to clean up by hand.
   #
+  # The directory is the recipe's to fill: mkdir makes it when it is not there, and
+  # one that already holds something is refused. `git clone --bare` accepts a
+  # non-empty directory and says nothing, so nothing below would notice -- the
+  # recipe would build a wrapper around whatever was already there, files and all.
+  #
   # Directories are entered with `builtin cd`, and the directory is made with
   # mkdir rather than `take`: fish's function namespace belongs to the USER, and on
   # this machine `cd` is a `ze` jumper -- `cd main` lands in whatever ze thinks you
@@ -65,6 +70,14 @@ function jclone --description "Clone an existing repo into the jj wrapper shape:
   or return 1
   builtin cd $argv[2]
   or return 1
+
+  # A directory that already holds something is not one this recipe fills: it
+  # builds a wrapper around whatever is there. `git clone --bare` would accept it
+  # and say nothing.
+  if test (count (command ls -A)) -gt 0
+    echo "jclone: $argv[2] already holds files; clone into a new directory" >&2
+    return 1
+  end
 
   set -l wrapper (pwd)
 

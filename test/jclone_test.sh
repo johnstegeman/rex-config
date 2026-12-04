@@ -552,7 +552,45 @@ if [ -e "$tmp/only" ]; then
   fail "a usage refusal creates nothing" "$tmp/only exists"
 fi
 
-# 12. A remote whose default branch is not main. The branch this builds is main,
+# 12. A target directory that already holds something is refused, and what was
+#     there is untouched: `git clone --bare` into a NON-empty directory succeeds,
+#     so nothing below refuses on its own and jclone must say so itself.
+mkdir -p "$tmp/taken"
+printf 'keep me\n' >"$tmp/taken/keep"
+run_jclone "$tmp" "$remote" taken
+ran=$((ran + 1))
+if [ "$status" -eq 0 ]; then
+  fail "a directory with files in it is refused" "exit 0: $(cat "$tmp/out")"
+fi
+ran=$((ran + 1))
+same "the refused directory keeps its file" "$(cat "$tmp/taken/keep" 2>/dev/null)" 'keep me'
+
+# 13. A bootstrap that fails stops the clone before main is made, so nothing
+#     downstream is built on a wrapper with no database.
+failbin=$tmp/failbin
+mkdir -p "$failbin"
+cat >"$failbin/bd" <<'STUB'
+#!/bin/sh
+printf 'standin bd: bootstrap refused on purpose\n' >&2
+exit 1
+STUB
+cp "$shim/rex" "$failbin/rex"
+chmod +x "$failbin/bd" "$failbin/rex"
+PATH=$failbin:$PATH run_jclone "$tmp" "$remote" fw
+ran=$((ran + 1))
+if [ "$status" -eq 0 ]; then
+  fail "a failed bootstrap fails the clone" "exit 0: $(cat "$tmp/out")"
+fi
+ran=$((ran + 1))
+if [ -e "$tmp/fw/main" ]; then
+  fail "a failed bootstrap leaves no main worktree" "$tmp/fw/main exists"
+fi
+ran=$((ran + 1))
+if [ -e "$tmp/fw/.beads" ]; then
+  fail "a failed bootstrap leaves no beads db" "$tmp/fw/.beads exists"
+fi
+
+# 14. A remote whose default branch is not main. The branch this builds is main,
 #     so a remote without one is refused -- and refused EARLY: before the setup
 #     worktree, before any bootstrap and before main's worktree, so what is left
 #     is a directory holding a bare .git and nothing else, not a half wrapper.
@@ -588,7 +626,7 @@ if [ "$(grep -c . "$BD_LOG")" -ne 1 ]; then
   fail "a refused clone runs no bd command" "bd log: $(tr '\t' ' ' <"$BD_LOG" | paste -sd';' -)"
 fi
 
-# 13. The opt-in: the same function against the REAL bd, on a fixture whose dolt
+# 15. The opt-in: the same function against the REAL bd, on a fixture whose dolt
 #     database was pushed by bd itself. A stand-in cannot prove the recovery, and
 #     this is the only coverage the recovery will ever have -- but it costs
 #     seconds, so it is not in the default path.
