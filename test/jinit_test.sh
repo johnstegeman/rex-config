@@ -2,20 +2,19 @@
 # jinit: the fish function that builds a fresh jj wrapper from an EMPTY remote.
 #
 # The end state this test holds jinit to -- the jj twin of the wrapper
-# ginit_test.sh holds ginit to:
+# ginit_test.sh holds ginit to, and deliberately the same shape:
 #
-#   <wrapper>/.jj      one colocated jj repo for the wrapper, made with
-#                      `jj git init --colocate` at the wrapper root
-#   <wrapper>/.git     the git repository jj keeps beside it, visible, and NOT
-#                      bare: a colocated checkout is a working tree
-#   <wrapper>/main     main's workspace, made with
-#                      `jj workspace add --colocate main`, sitting at the seed
-#                      commit
-#   <wrapper>/         jj's `default` workspace, left at the wrapper root with
-#                      the seed in it
+#   <wrapper>/.git     the ONE git store, BARE. Nothing is checked out at the
+#                      root, so nothing the remote tracks sits above main for an
+#                      upward-searching tool to find.
+#   <wrapper>/main     main's checkout: a git worktree of that store AND a
+#                      colocated jj workspace, named `main`, on the seed commit
 #   <wrapper>/.beads   a fresh beads db at the wrapper root, dolt remote = the
 #                      git remote, pushed
-#   <wrapper>/         and no hook file, and no `jws`, `djo` or `wt` in sight
+#   <wrapper>/         and no `.jj` (the wrapper's one jj repo lives in
+#                      main/.jj), no `setup` worktree, no `chore/setup` branch
+#                      left behind, no hook file, and no `jws`, `djo` or `wt` in
+#                      sight
 #
 # THE REVERSAL, so the missing assertions below are not read as gaps. The
 # archived jj-era test (`git show 8cf9eb3:test/jinit_test.sh`; the function
@@ -23,18 +22,20 @@
 # wrapper with `.git` nowhere, whose `default` workspace was sparse-cleared,
 # parked on `root()`, and given an "intentionally empty" marker commit so a
 # stray snapshot could not absorb the wrapper. The design of 2026-12-03
-# (docs/superpowers/specs/2026-12-03-vcs-agnostic-new-work-design.md) reverses
-# that, because colocation is what lets the flow's git reads see the wrapper at
-# all -- detection converts a non-colocated checkout, and a wrapper should not
-# need converting. So `default` now stays at the wrapper root with the seed, and
-# `.git` is expected. The archived assertions about `default` being inert (an
-# empty `sparse list`, a parent at `root()`, the marker commit) are DELETED, not
-# forgotten: they assert the shape this flow no longer builds. The 2026-11-03
+# (docs/superpowers/specs/2026-12-03-vcs-agnostic-new-work-design.md) reversed
+# that in favour of colocation with jj's `default` workspace holding the seed at
+# the wrapper root. The design of 2026-12-04
+# (docs/superpowers/specs/2026-12-04-bare-root-jj-wrapper-design.md) partially
+# reverses THAT, in favour of the git wrapper's own shape: the root is no longer
+# a checkout at all, so no `default` workspace sits on it, and the wrapper's one
+# jj repo lives inside main. The archived assertions about `default` being inert
+# (an empty `sparse list`, a parent at `root()`, the marker commit) are DELETED,
+# not forgotten: they assert a shape this flow no longer builds. The 2026-11-03
 # design they came from is history and lives in docs/archive/jj-era/.
 #
-# The sparse clear is not needed either: every workspace beside the wrapper
-# carries its own `.git`, so a snapshot taken at the wrapper root leaves them
-# alone, and `.beads/` is in the seed's .gitignore.
+# The sparse clear is not needed either, and never will be: nothing is checked
+# out at the wrapper root. Every checkout beside it carries its own `.git`
+# gitfile into the one store, and `.beads/` is in the seed's .gitignore.
 #
 # The function under test is a REPO file: it lives at fish/functions/jinit.fish,
 # versioned with the flow it serves and installed into ~/.config/fish/functions
@@ -44,12 +45,14 @@
 #
 # What is real and what is a stand-in:
 #
-#   real     jj, git, fish, and the fish function itself (a colocated repo with
-#            a real jj workspace beside it is what the flow expects to find)
+#   real     jj, git, fish, and the fish function itself (a bare root with a
+#            colocated jj workspace in main is what the flow expects to find)
 #   stand-in bd, because a real init plus dolt push costs seconds and this file
 #            runs in the default `bash test/run.sh`. The stand-in records every
 #            call (cwd and arguments) and leaves the files bd leaves, so the shape
 #            assertions below are about jinit, not about bd.
+#   stand-in rex: jinit ends by renaming the window, and a test that renamed the
+#            developer's real window would be a test with a side effect.
 #   stand-in jws, djo and wt: the jj-era flow's own tools, gone from this one.
 #            Each records the call and refuses, so a recipe that reached for one
 #            fails loudly instead of quietly building the same directory another
@@ -97,12 +100,21 @@ if [ ! -f "$JINIT_FILE" ]; then
   exit 1
 fi
 
-# The bd stand-in ahead of the real one on PATH. `command -v` in fish still finds
-# it: it is an executable file, which is all `command` looks for.
+# Stand-ins ahead of the real programs on PATH. `command -v` in fish still finds
+# them: they are executable files, which is all `command` looks for. rex is a
+# stand-in because jinit ends by renaming the window, and a test that renamed
+# the developer's real window would be a test with a side effect.
 shim=$tmp/bin
 mkdir -p "$shim"
+export REX_ARGS=$tmp/rex-args
 export BD_LOG=$tmp/bd-log
+: >"$REX_ARGS"
 : >"$BD_LOG"
+
+cat >"$shim/rex" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$REX_ARGS"
+STUB
 
 cat >"$shim/bd" <<'STUB'
 #!/bin/sh
@@ -121,7 +133,7 @@ case "$1" in
 esac
 exit 0
 STUB
-chmod +x "$shim/bd"
+chmod +x "$shim/rex" "$shim/bd"
 # the PATH without the stand-ins, for the opt-in pass that wants the real bd
 base_path=$PATH
 export PATH=$shim:$PATH
@@ -174,7 +186,9 @@ chmod +x "$guards/jws" "$guards/djo" "$guards/wt"
 export PATH=$guards:$PATH
 
 # run_jinit WORKDIR ARGS... ; stdout in $tmp/out, stderr in $tmp/err, and the
-# function's OWN exit status in $status -- which is the whole contract.
+# function's OWN exit status in $status -- which is part of the contract. The
+# last line of $tmp/out is the directory the caller is left in, so where the
+# function ends can be asserted rather than only implied by the window rename.
 #
 # `fish --no-config` because the developer's own config.fish activates mise and
 # rewrites the PATH; the function is sourced by path instead. Its own directory
@@ -186,7 +200,7 @@ run_jinit() {
   local dir=$1
   shift
   ( cd "$dir" && fish --no-config -c \
-    'set -g fish_function_path "$HIJACK" (dirname "$JINIT_FILE"); source "$JINIT_FILE"; jinit $argv' \
+    'set -g fish_function_path "$HIJACK" (dirname "$JINIT_FILE"); source "$JINIT_FILE"; jinit $argv; set -l r $status; printf "%s\\n" $PWD; exit $r' \
     -- "$@" ) </dev/null >"$tmp/out" 2>"$tmp/err"
   status=$?
 }
@@ -293,19 +307,32 @@ for gone in jws djo wt; do
       "$gone was called: [$(paste -sd';' "$log")]"
   fi
 done
-
-# 1. The colocated wrapper: .jj and the .git jj keeps beside it, at the wrapper
-#    root, in a working tree rather than a bare repository -- and pointed at the
-#    remote, so the flow's git reads and its fetch both have one.
+# ... and it ends where gclone and jclone end: the caller's shell is in
+# <wrapper>/main (the bare root is a directory where every tool refuses, so
+# ending there would be worse than useless), and the window is titled for the
+# checkout the person is now in.
 ran=$((ran + 1))
-if [ ! -d "$tmp/w/.jj/repo" ]; then
-  fail "the wrapper is a jj repo" "no $tmp/w/.jj/repo"
+if [ "$(cat "$REX_ARGS")" != 'window rename main' ]; then
+  fail "jinit renames the window to main" "rex got: [$(cat "$REX_ARGS")]"
 fi
+same "jinit leaves the caller in <wrapper>/main" "$(tail -n 1 "$tmp/out")" "$tmp/w/main"
+# ... and its closing summary says where the person already IS: jinit put them in
+# <wrapper>/main, so a `cd <name>/main` line -- ginit's, whose recipe stops at the
+# root -- would name a path that does not exist from there.
 ran=$((ran + 1))
-if [ ! -d "$tmp/w/.git" ]; then
-  fail "the wrapper holds a visible .git" "no $tmp/w/.git"
-elif [ "$(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != false ]; then
-  fail "the wrapper's .git is a working tree, not bare" \
+next_line=$(grep -F 'next:' "$tmp/out")
+case $next_line in
+  '' | *'cd '*) fail "the summary points at the work, not at a cd" "next: [$next_line]" ;;
+esac
+
+# 1. The bare root: the ONE git store, and no working copy at the wrapper at all.
+#    Bare is the point -- nothing the remote tracks is checked out above main for
+#    an upward-searching tool to find -- and the root holds nothing but the store,
+#    main's checkout and the beads db. The throwaway worktree the seed was made in
+#    is gone, and so is the branch it was checked out on.
+ran=$((ran + 1))
+if [ "$(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != true ]; then
+  fail "the wrapper's .git is bare" \
     "git says: $(git -C "$tmp/w" --no-optional-locks rev-parse --is-bare-repository 2>&1)"
 fi
 ran=$((ran + 1))
@@ -313,26 +340,52 @@ origin=$(git -C "$tmp/w" --no-optional-locks config --get remote.origin.url 2>/d
 if [ "$origin" != "$remote" ]; then
   fail "the wrapper's origin is the remote" "origin: [$origin]"
 fi
+# ... and nothing else is at the root: no `default` workspace holding the seed,
+# no `setup` worktree (or its branch) left behind by the seed, no .jj.
+same "the wrapper root holds only .git, main and .beads" \
+  "$(ls -A "$tmp/w" | sort | paste -sd' ' -)" '.beads .git main'
+ran=$((ran + 1))
+if [ -e "$tmp/w/setup" ]; then
+  fail "the seed worktree is removed" "$tmp/w/setup still exists"
+fi
+ran=$((ran + 1))
+if git -C "$tmp/w" --no-optional-locks show-ref --verify --quiet refs/heads/chore/setup; then
+  fail "the seed branch is deleted" "refs/heads/chore/setup still exists"
+fi
 
-# 2. Both workspaces, where this layout puts them: `default` at the wrapper root
-#    (the reversal -- the archived shape parked it on root()) and `main` beside
-#    it. main's own .git is a gitfile naming the wrapper's repository, which is
-#    what "a workspace of THIS wrapper" means to everything that reads it later.
+# 2. main: a git worktree of the root's store AND a colocated jj workspace, named
+#    main, at <wrapper>/main. It is jj's only workspace -- the wrapper root is no
+#    workspace at all -- and the wrapper's one jj repo lives inside main, so every
+#    jj command below takes main as its repository. main's .git is a gitfile
+#    naming the wrapper's repository, which is what "a workspace of THIS wrapper"
+#    means to everything that reads it later.
 #    The archived plan's own assertions are dropped with the shape it asserted:
 #    there is no `jws` to run, so nothing asserts its calls, and no hook
 #    configuration is written, so nothing asserts one.
-ran=$((ran + 1))
-spaces=$(ws_list "$tmp/w")
-if ! grep -Fxq "$(printf 'default\t%s' "$tmp/w")" <<<"$spaces"; then
-  fail "the default workspace is at the wrapper root" "jj workspace list: [$(tr '\t' ' ' <<<"$spaces" | paste -sd';' -)]"
-fi
+spaces=$(ws_list "$tmp/w/main")
+same "jj lists exactly one workspace" "$(printf '%s\n' "$spaces" | grep -c .)" 1
 ran=$((ran + 1))
 if ! grep -Fxq "$(printf 'main\t%s' "$tmp/w/main")" <<<"$spaces"; then
-  fail "main's workspace is at <wrapper>/main" "jj workspace list: [$(tr '\t' ' ' <<<"$spaces" | paste -sd';' -)]"
+  fail "main is a jj workspace named main" \
+    "jj workspace list: [$(tr '\t' ' ' <<<"$spaces" | paste -sd';' -)]"
 fi
+# ... and jj names no repository at the wrapper root: the wrapper's one jj repo
+# lives inside main, so the root is not a workspace and has nothing of jj's to
+# answer with. This is jclone_test.sh's assertion, for the wrapper jinit builds.
 ran=$((ran + 1))
-if [ ! -d "$tmp/w/main" ]; then
-  fail "main's workspace directory exists" "no $tmp/w/main"
+if ( cd "$tmp/w" && jj --ignore-working-copy workspace root >/dev/null 2>&1 ); then
+  fail "jj at the wrapper root names no repo" "jj workspace root answered in $tmp/w"
+fi
+# ... and colocation is real from git's side too: the bare root is not a work
+# tree, so `git status` in main is what a person's plain git calls work. Empty
+# output, not just exit 0: a dirty tree exits 0 too, and a seed that left a
+# stray file behind would pass the exit-status form of this check.
+ran=$((ran + 1))
+main_porcelain=$( cd "$tmp/w/main" && git --no-optional-locks status --porcelain 2>&1 )
+main_status=$?
+if [ "$main_status" -ne 0 ] || [ -n "$main_porcelain" ]; then
+  fail "git works inside main" \
+    "git status in $tmp/w/main exited $main_status and said: [$(paste -sd';' - <<<"$main_porcelain")]"
 fi
 # jj writes this gitfile relative to the workspace; git writes it absolute. Both
 # are the same answer, and either one names the wrapper's .git/worktrees entry.
@@ -342,6 +395,15 @@ case $main_gitfile in
   "gitdir: $tmp/w/.git/worktrees/main" | 'gitdir: ../.git/worktrees/main') ;;
   *) fail "main is the wrapper's own workspace" "main/.git says: [$main_gitfile]" ;;
 esac
+# ... and main is wired to the remote's branch, as ginit, gclone and jclone leave
+# theirs: `git pull` and `git push` inside it do the obvious thing without the
+# person naming the upstream first. jj's tracking of main@origin is a separate
+# thing, asserted below.
+ran=$((ran + 1))
+upstream=$(git -C "$tmp/w/main" --no-optional-locks rev-parse --abbrev-ref 'main@{upstream}' 2>/dev/null)
+if [ "$upstream" != 'origin/main' ]; then
+  fail "main tracks origin/main" "upstream: [$upstream]"
+fi
 
 # 3. The seed commit, read from the REMOTE rather than from the working copy:
 #    "the seed was committed and pushed" is what a fresh clone gets, and it is
@@ -373,8 +435,10 @@ fi
 # 4. main's workspace sits at the seed commit and holds its files, and the local
 #    bookmark tracks its remote counterpart -- jj only moves a bookmark a fetch
 #    can see as tracked, so an untracked main would go stale on the next fetch.
+#    `@-` because a workspace's own working-copy commit is the empty one on top
+#    of the seed.
 ran=$((ran + 1))
-main_parent=$(rev "$tmp/w" 'main@-' 'description.first_line()')
+main_parent=$(rev "$tmp/w/main" 'main@-' 'description.first_line()')
 if [ "$main_parent" != 'seed: README and gitignore' ]; then
   fail "main's workspace sits at the seed commit" "main@- says: [$main_parent]"
 fi
@@ -385,13 +449,13 @@ for want in README.md .gitignore; do
   fi
 done
 ran=$((ran + 1))
-bookmarks=$( cd "$tmp/w" && jj --ignore-working-copy bookmark list -a \
+bookmarks=$( cd "$tmp/w/main" && jj --ignore-working-copy bookmark list -a \
   -T 'name ++ "@" ++ remote ++ " " ++ if(tracked, "tracked", "untracked") ++ "\n"' 2>/dev/null )
 if ! grep -Fxq 'main@origin tracked' <<<"$bookmarks"; then
   fail "the main bookmark tracks main@origin" "$bookmarks"
 fi
 ran=$((ran + 1))
-local_bookmarks=$( cd "$tmp/w" && jj --ignore-working-copy bookmark list -T 'name ++ "\n"' 2>/dev/null )
+local_bookmarks=$( cd "$tmp/w/main" && jj --ignore-working-copy bookmark list -T 'name ++ "\n"' 2>/dev/null )
 if ! grep -Fxq main <<<"$local_bookmarks"; then
   fail "the wrapper has a local main bookmark" "jj bookmark list: [$local_bookmarks]"
 fi
@@ -419,6 +483,13 @@ ran=$((ran + 1))
 wrapper_config=$(cat "$tmp/w/.beads/config.yaml" 2>/dev/null)
 if ! grep -Eq "^[[:space:]]*remote:[[:space:]]*\"?$remote\"?[[:space:]]*$" <<<"$wrapper_config"; then
   fail "the wrapper's beads config names the git remote as its sync remote" "[$wrapper_config]"
+fi
+# ... and the database is named, as jclone_test.sh asserts about the recovered
+# one: the flow's dolt remote is the one that names `beads`, so a metadata.json
+# naming another database is a wrapper whose later pushes go somewhere else.
+ran=$((ran + 1))
+if ! grep -Fq '"dolt_database": "beads"' "$tmp/w/.beads/metadata.json" 2>/dev/null; then
+  fail "the minted database is named beads" "$(cat "$tmp/w/.beads/metadata.json" 2>&1)"
 fi
 ran=$((ran + 1))
 beads_mode=$(ls -ld "$tmp/w/.beads" 2>/dev/null | cut -c1-10)
@@ -500,8 +571,7 @@ ran=$((ran + 1))
 if [ -e "$tmp/w/nested" ]; then
   fail "a refused nest removes the directory it made" "$tmp/w/nested still exists"
 fi
-ran=$((ran + 1))
-if [ ! -d "$tmp/w/.jj/repo" ] || [ ! -d "$tmp/w/main" ]; then
+if [ ! -d "$tmp/w/.git" ] || [ ! -d "$tmp/w/main/.jj/repo" ]; then
   fail "a refused nest leaves the wrapper intact" "$(ls -a "$tmp/w")"
 fi
 
@@ -531,8 +601,8 @@ if [ "${REX_TEST_REAL_BD:-0}" = 1 ]; then
     fail "the real bd put its db at the wrapper root" "no $tmp/rw/.beads/embeddeddolt"
   fi
   ran=$((ran + 1))
-  if [ ! -d "$tmp/rw/.jj/repo" ] || [ "$(git -C "$tmp/rw" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != false ]; then
-    fail "the real-bd wrapper is colocated with a visible .git" "$(ls -a "$tmp/rw")"
+  if [ ! -d "$tmp/rw/main/.jj/repo" ] || [ "$(git -C "$tmp/rw" --no-optional-locks rev-parse --is-bare-repository 2>&1)" != true ]; then
+    fail "the real-bd wrapper has a bare root and a colocated main" "$(ls -a "$tmp/rw") $(ls -a "$tmp/rw/main" 2>&1)"
   fi
   ran=$((ran + 1))
   if ! ( cd "$tmp/rw/main" && PATH="$realbin:$base_path" bd list >/dev/null 2>&1 ); then

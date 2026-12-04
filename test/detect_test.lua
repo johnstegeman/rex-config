@@ -104,18 +104,18 @@ eq("workspace: an empty main names no directory", M.workspace_dir("", "feat/x"),
 eq("workspace: a trailing slash names no parent", M.workspace_dir("/w/foo/", "feat/x"), nil)
 eq("workspace: no main at all names no directory", M.workspace_dir(nil, "feat/x"), nil)
 
--- A wrapper whose primary checkout is the wrapper itself -- the colocated
--- wrapper jinit builds, with jj's default workspace at the root and main as a
--- sibling -- is its own base. The records under it are the checkouts it holds,
--- not the directory they hang off, so base is never <root>/main: the wrapper is
--- where base has to be for its worktrees to be siblings of it.
+-- A wrapper whose primary checkout is the wrapper itself is its own base: the
+-- listing's first record IS the directory it was probed at, and the records under
+-- it are the checkouts it holds rather than siblings of the directory they hang
+-- off. The bare root the recipes build now is the other case, asserted above;
+-- this one is still the answer for a wrapper built by the older recipes, where
+-- the root was a checkout and main sat below it, so the rule has to keep it.
 local colocated = { { path = "/w/repo" }, { path = "/w/repo/main" } }
 eq("base: a wrapper probed at its own root is its own base", M.base_dir(colocated, "/w/repo"), "/w/repo")
--- ... and its main is still the workspace BESIDE it, not the root: `default`
--- sitting at the wrapper root makes the base a working tree, so the rule for a
--- working-tree base would name the wrapper -- and then a new directory would be
--- the wrapper's sibling instead of one of the checkouts it holds. The listing
--- names <base>/main, and that is the checkout the flow works in.
+-- ... and its main is still the checkout BESIDE it, not the root: a working-tree
+-- base would otherwise name itself, and then a new directory would be the
+-- wrapper's sibling instead of one of the checkouts it holds. The listing names
+-- <base>/main, and that is the checkout the flow works in.
 eq("main: the colocated wrapper's main is the workspace beside it", M.main_dir(colocated, "/w/repo"), "/w/repo/main")
 -- No workspace_dir assertion here: it was the same call the bare-wrapper block
 -- above already makes -- workspace_dir takes only (main, name), so the same two

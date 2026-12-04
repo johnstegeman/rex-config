@@ -580,6 +580,79 @@ else
   check_wrapper wrapper-without-main "$wrapper"
 fi
 
+# The jj wrapper: the same bare root, with main a COLOCATED jj workspace and the
+# jj repo inside it, so the root's own jj probe answers nothing at all. This is
+# the shape jclone builds, and the one the bare-root rule has to recognise.
+build_jj_wrapper() {  # build_jj_wrapper DIR
+  local wrapper=$1
+  mkdir -p "$wrapper" || return 1
+  git init -q --bare --initial-branch=main "$wrapper/.git" 2>>"$tmp/wrapper-err" || return 1
+  git -C "$wrapper" worktree add -q --orphan -b main "$wrapper/main" 2>>"$tmp/wrapper-err" || return 1
+  printf '# w\n' >"$wrapper/main/README.md" || return 1
+  git -C "$wrapper/main" add -A 2>>"$tmp/wrapper-err" || return 1
+  git -C "$wrapper/main" -c user.name=t -c user.email=t@t commit -qm seed 2>>"$tmp/wrapper-err" || return 1
+  # jj talks on success -- an import summary, and a warning that it is colocating
+  # inside a worktree -- so its words are kept aside and reach wrapper-err only when
+  # the step fails: wrapper-err is what a caller prints, and a build that worked
+  # must leave no line in it.
+  ( cd "$wrapper/main" && jj git init --colocate >/dev/null 2>"$tmp/jj-wrapper-err" \
+    && jj workspace rename main 2>>"$tmp/jj-wrapper-err" ) \
+    || { cat "$tmp/jj-wrapper-err" >>"$tmp/wrapper-err" 2>/dev/null; return 1; }
+}
+
+# Probed from main, where a person works, and then from the wrapper root, where
+# the key is pressed and the wrapper's .beads lives.
+check_jj_wrapper() {  # check_jj_wrapper NAME DIR
+  local name=$1 wrapper=$2
+  wrappers=$((wrappers + 1))
+  ran=$((ran + 1))
+  probe_project "$wrapper/main"
+  # A probe that never answered is not several wrong answers: without this the
+  # error check below reads an empty file and reports one `got , want jj` per
+  # assertion instead of the crash that caused it.
+  if [ "$probe_status" -ne 0 ]; then
+    fail "$name: project_for answers in main" \
+      "lua exited $probe_status: $(sed -n 1p "$tmp/answer-err")"
+    return
+  fi
+  if [ -n "$(answer_field error)" ]; then
+    fail "$name: project_for answers in main" "$(answer_field error)"
+    return
+  fi
+  same "$name: vcs in main" "$(answer_field vcs)" jj
+  same "$name: the root is main" "$(answer_field root)" "$wrapper/main"
+  same "$name: the base is the wrapper" "$(answer_field base)" "$wrapper"
+  same "$name: main is the checkout beside it" "$(answer_field main)" "$wrapper/main"
+  ran=$((ran + 1))
+  probe_project "$wrapper"
+  if [ "$probe_status" -ne 0 ]; then
+    fail "$name (root): project_for answers" \
+      "lua exited $probe_status: $(sed -n 1p "$tmp/answer-err")"
+    return
+  fi
+  if [ -n "$(answer_field error)" ]; then
+    fail "$name: the wrapper root is a start point" "$(answer_field error)"
+    return
+  fi
+  same "$name (root): vcs" "$(answer_field vcs)" jj
+  same "$name (root): the root is the wrapper" "$(answer_field root)" "$wrapper"
+  same "$name (root): the base is the wrapper" "$(answer_field base)" "$wrapper"
+  same "$name (root): main is the checkout beside it" "$(answer_field main)" "$wrapper/main"
+  same "$name (root): the project is named after the wrapper" \
+    "$(answer_field name)" "$(basename "$wrapper")"
+  same "$name (root): no notice" "$(answer_field notices)" 0
+  printf 'shape %s\n' "$name"
+  printf 'shape %s (root)\n' "$name"
+}
+
+jj_wrapper=$tmp/jj-wrapper
+ran=$((ran + 1))
+if ! build_jj_wrapper "$jj_wrapper"; then
+  fail "the jj wrapper builds" "$(sed -n 1p "$tmp/wrapper-err")"
+else
+  check_jj_wrapper jj-wrapper "$jj_wrapper"
+fi
+
 if [ "$shapes" -eq 0 ]; then
   fail "the fixture declares its shapes" "no shape record was read from $FIXTURE"
 fi

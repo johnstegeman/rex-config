@@ -503,6 +503,43 @@ eq("the wrapper root is listed from the directory that was probed",
 eq("the wrapper root is named from there too", call_with(stub, GIT_COMMON).cwd,
   "/x/pmm-iris")
 
+-- ... and the same bare root whose main is a COLOCATED jj WORKSPACE is a jj
+-- project, not a git one: the wrapper the recipes build keeps its one jj repo
+-- inside main, so nothing at the root answers for jj and detection has to ask
+-- jj inside <root>/main. Nothing is converted on the strength of it: the root
+-- is a bare repository git reads fine, so there is no checkout here to
+-- colocate (the conversion is for a jj workspace git cannot see).
+--
+-- The reply is keyed on the directory the probe was handed, which a table filed
+-- under the command alone cannot express -- the same command has to answer
+-- differently at the root and in main -- and which needs no change to the
+-- stub: a reply may be a function of the call, as several below already are.
+stub = project_stub{ toplevel = { ok = false, code = 128, stdout = "",
+  stderr = "fatal: this operation must be run in a work tree\n" } }
+stub.exec_replies[JJ_PROBE] = function(_, opts)
+  local cwd = type(opts) == "table" and opts.cwd or nil
+  if cwd == "/x/pmm-iris/main" then
+    return { ok = true, code = 0, stdout = "/x/pmm-iris/main\n", stderr = "" }
+  end
+  return { ok = false, code = 1, stdout = "",
+    stderr = "Error: The repository does not exist: " .. tostring(cwd) .. "\n" }
+end
+project = M.project_for("/x/pmm-iris")
+eq("a bare wrapper whose main is a jj workspace is a jj project",
+  project and project.vcs, "jj")
+eq("a jj wrapper root is its own root", project and project.root, "/x/pmm-iris")
+eq("a jj wrapper root is its own base", project and project.base, "/x/pmm-iris")
+eq("a jj wrapper root keeps main beside it", project and project.main,
+  "/x/pmm-iris/main")
+eq("a jj wrapper root changes nothing", project and project.notices, {})
+eq("a jj wrapper root runs no conversion", times(stub, JJ_CONVERT), 0)
+eq("the bare root's listing is read at the root", call_with(stub, GIT_LISTING).cwd,
+  "/x/pmm-iris")
+eq("jj is asked inside main to tell a jj wrapper from a git one",
+  (calls_for(stub, JJ_PROBE)[2] or {}).cwd, "/x/pmm-iris/main")
+-- ... and exactly twice, so the index above is not a guess: a third probe would
+-- make [2] mean something else, and a wrapper is asked in main only once.
+eq("a wrapper root is probed exactly twice", #calls_for(stub, JJ_PROBE), 2)
 -- A jj that ran, exited 0 and named no root is a refusal of its own, and it is
 -- not the wrapper's bare root: jj said this directory is its and named nothing,
 -- so the listing is never read on its behalf. The refusal is vcs_state's, so the

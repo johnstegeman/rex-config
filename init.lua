@@ -193,12 +193,18 @@ end
 -- only .git, so its checkout is the worktree named main beside it, and any
 -- other base is a checkout itself.
 --
--- The exception is the colocated jj wrapper jinit and jclone build: jj's
--- `default` workspace sits at the wrapper root, so the base is a working tree
--- there, and main is the workspace beside it. The listing already names it --
--- the base holds a checkout called main -- and taking it is what puts a new
--- directory INSIDE the wrapper rather than beside it, which is where the
--- wrapper layout puts every checkout it holds.
+-- The discriminator is the LISTING's first record, not the base alone: a listing
+-- whose first record is the bare root short-circuits to <base>/main, because
+-- nothing is checked out at a bare root and main is the checkout beside it.
+-- Every other shape is answered by the loop below, which looks for a record AT
+-- <base>/main: a base that is a working tree is itself, unless a checkout named
+-- main sits below it, and then that checkout is where the flow works. That
+-- loop is what still answers for a wrapper built before the bare root replaced
+-- it (jj's `default` workspace holding the clone's files at the wrapper root),
+-- and it is also what answers for a plain repository that happens to hold a
+-- worktree called main. Taking <base>/main there is what puts a new directory
+-- INSIDE the wrapper rather than beside it, which is where the wrapper layout
+-- puts every checkout it holds.
 function M.main_dir(worktrees, base)
   local first = type(worktrees) == "table" and worktrees[1] or nil
   local beside = tostring(base) .. "/main"
@@ -1185,6 +1191,11 @@ function M.project_for(cwd)
   end
   local root = state ~= nil and state.root or cwd
   local bare_root = state == nil
+  -- The answer both probes gave, held in a local of its own: the bare-root rule
+  -- below is the one place that revises it, and it must not revise it through a
+  -- synthesized state -- the colocation block above is keyed on a real state, so
+  -- nothing is converted on the strength of what the checkout beside a bare root is.
+  local vcs = state ~= nil and state.vcs or "git"
 
   local notices = {}
   -- A git that did not run (127) or did not answer (124) never saw this checkout,
@@ -1228,6 +1239,15 @@ function M.project_for(cwd)
     -- The listing's own first record is the root here, because the probe that
     -- would have named one refused: at a bare root the two are the same directory.
     root = first.path
+    -- A jj wrapper keeps its jj repo inside main, so the root's own probes answer
+    -- nothing of jj's: the directory is a bare repository, and that is all git can
+    -- say about it. One probe in the checkout beside it is what tells a jj wrapper
+    -- from a git one. Without it this directory reads as a git project, and a new
+    -- directory would be made with git worktree add in a repository jj owns.
+    local inner = run_in_shell("jj workspace root", root .. "/main")
+    if probe_root(inner) ~= nil then
+      vcs = "jj"
+    end
   end
   local base = M.base_dir(worktrees, root)
 
@@ -1249,7 +1269,7 @@ function M.project_for(cwd)
   end
 
   return {
-    vcs = state ~= nil and state.vcs or "git",
+    vcs = vcs,
     root = root,
     base = base,
     main = M.main_dir(worktrees, base),
@@ -1269,8 +1289,9 @@ end
 local NO_DATABASE = "no beads database"
 
 -- Whether the project has a beads database, asked from the main worktree: in
--- the wrapper layout the root holds only .git, and main/.beads/redirect is
--- what resolves the database.
+-- the wrapper layout the root holds only .git and the database beside it, and bd
+-- finds <wrapper>/.beads by walking UP from main. Nothing redirects it -- main
+-- carries no .beads of its own, which is what the wrapper tests assert.
 --
 -- Returns true, or false and the reason bd gave: nil when bd ran and reported no
 -- database itself, and a message when bd could not be started or failed.

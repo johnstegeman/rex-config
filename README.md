@@ -17,8 +17,9 @@ ctrl+space>n  →  bead · branch · worktree · base · agent · prompt
 
 1. `ctrl+space>n` runs the action `work_new`. It reads the focused terminal's
    directory, works out which project that is, and refuses (naming the reason)
-   if the directory is not in a git worktree or a jj workspace, or the project
-   has no beads database.
+   if the directory is no checkout it can work in — not a git worktree, not a
+   jj workspace, and not a wrapper's bare root either — or the project has no
+   beads database.
 2. Otherwise it asks, in order:
 
    | # | Question | How | Opens on |
@@ -124,6 +125,11 @@ the directory the key was pressed in, and between them they name three states:
   converted in place with `jj git colocation enable`, one line in the log saying
   so, because the repository reads the flow needs are git's.
 
+A wrapper's bare root is the one directory the flow accepts where neither probe
+names anything, because nothing is checked out there: it reads `git worktree
+list` at that root instead, takes `main` to be the checkout beside it, and asks
+jj inside `main` whether the wrapper is a jj one.
+
 In a jj checkout only jj mutates VCS state: the fetch is `jj git fetch`, the
 checkout is `jj workspace add` and the branch is `jj bookmark create`. No git
 process of the flow's writes to that repository.
@@ -198,11 +204,12 @@ anyway.
 On the login shell's `PATH` (Rex actions run with a minimal `PATH`, so these are
 looked up through your shell):
 
-- **jj 0.47 or newer**, for a jj project: the flow reads a jj project's
-  bookmarks with `jj bookmark list --all-remotes` and makes a checkout with
-  `jj workspace add --colocate`. A jj that is not installed is a loud error
-  naming this floor, rather than a directory read as a plain git
-  repository.
+- **jj 0.47 or newer**, for a jj project and for the two jj recipes: the flow
+  reads a jj project's bookmarks with `jj bookmark list --all-remotes` and
+  makes a checkout with `jj workspace add --colocate`, and `jinit`/`jclone`
+  build a wrapper's `main` with `jj git init --colocate` and name its workspace
+  with `jj workspace rename`. A jj that is not installed is a loud error naming
+  this floor, rather than a directory read as a plain git repository.
 - **git 2.31 or newer**, for a git project and for the recipes below. One word
   sets that floor: the flow asks git for the project's common directory in its
   absolute form, `rev-parse --path-format=absolute --git-common-dir`, and
@@ -210,10 +217,10 @@ looked up through your shell):
   --porcelain`, `worktree add -b`, `rev-parse --verify`, `check-ref-format`)
   runs on older gits. The vendored `test/fixtures/CONTRACT.md` still says 2.28:
   that file is pi-rex's contract, not this flow's, and 2.31 is the extra
-  requirement this flow's own read puts on top of it. One recipe asks for more
-  still: `ginit` seeds its first commit with `git worktree add --orphan`, which
-  arrived in **git 2.42** — so a machine on 2.31 runs the flow and every recipe
-  but `ginit`, and `ginit` is the one thing that says so.
+  requirement this flow's own read puts on top of it. Two recipes ask for more
+  still: `ginit` and `jinit` seed their first commit with `git worktree add
+  --orphan`, which arrived in **git 2.42** — so a machine on 2.31 runs the flow
+  and the two `clone` recipes, and `ginit` and `jinit` are what say so.
 - **bd**, for `bd ready` and for claiming the picked bead.
 - **your agent** — default `pi`; anything that takes a prompt argument works.
 - **jq**, only where the bead rows are parsed: `new-work.sh beads` reads
@@ -267,28 +274,56 @@ to a function: a prompt only pauses an action's own run.
 The flow works in any git or jj checkout, but the layout it was built for is a
 *wrapper*: one directory that holds the repository and one checkout per branch
 inside it, so a new checkout lands beside `main` rather than somewhere else in
-the tree. Four fish recipes build that layout, and they are versioned here, in
+the tree:
+
+```
+<dir>/.git    bare: the wrapper's one git store, with nothing checked out here
+<dir>/main    the checkout work happens in, beside it
+<dir>/<name>  every other checkout, beside `main`
+<dir>/.beads  the beads database, beside the checkouts rather than inside one
+```
+
+Nothing is ever checked out at `<dir>` itself, and that is the point: a copy
+there would be a second copy of every file above `main`, and a tool that searches
+upward from inside a checkout would find it. A member package whose test script
+is `vitest run -c ../../vitest.config.ts` found the root's copy and then could
+not find vitest, because the root had no `node_modules`.
+
+Four fish recipes build that layout, and they are versioned here, in
 `fish/functions`, rather than living only in your fish configuration:
 
 | Recipe | What it builds |
 |---|---|
-| `ginit <directory> <remote>` | a plain-git wrapper: `<dir>/.git` is a bare repository, `<dir>/main` is a worktree of it, and `<dir>/.beads` is a fresh database pushed to that remote |
-| `gclone <remote> <directory>` | the same plain-git wrapper from a repository that already exists; its database is recovered with `bd bootstrap` |
-| `jinit <directory> <remote>` | the colocated jj wrapper: `jj git init --colocate` at the root with jj's `default` workspace there, `<dir>/main` a workspace of it made by `jj workspace add --colocate main`, and a fresh database |
-| `jclone <remote> <directory>` | the same colocated jj wrapper from a repository that already exists, with its database recovered |
+| `ginit <directory> <remote>` | the wrapper from an empty remote: a bare `<dir>/.git`, `<dir>/main` a worktree of it, and `<dir>/.beads` a fresh database pushed to that remote |
+| `gclone <remote> <directory>` | the same wrapper from a repository that already exists; its database is recovered with `bd bootstrap` |
+| `jinit <directory> <remote>` | the same wrapper with jj in charge of `main`: `<dir>/main` is a colocated jj workspace named `main`, holding the wrapper's one jj repo, and `<dir>/.beads` is a fresh database pushed to that remote |
+| `jclone <remote> <directory>` | the same jj wrapper from a repository that already exists, with its database recovered |
+
+All four build the one shape. What differs is how `main` is made — `git worktree
+add main main` on its own for the git recipes, and then `jj git init --colocate`
+in it and `jj workspace rename main` for the jj ones — and how the database
+arrives: minted at the root and pushed by the two `init` recipes, recovered from
+the remote by the two `clone` recipes.
 
 `gclone` and `jclone` take the remote first and the directory second, and both
 arguments are required: a missing one is a usage error rather than a directory
 named after the remote. `ginit` and `jinit` assume the remote is a plain, empty
-repository. `ginit` needs git 2.42 or newer for its `git worktree add --orphan`
-seed; nothing else here does.
+repository. `ginit` and `jinit` need git 2.42 or newer for their `git worktree
+add --orphan` seed; the two `clone` recipes need nothing beyond the flow's own
+floors.
 
 Press the key from inside `<wrapper>/main` and the new checkout appears in the
-wrapper beside it.
+wrapper beside it. From the wrapper root it works as well — the root is no
+checkout at all, so the flow reads the checkouts it holds and asks jj inside
+`main` which VCS owns the wrapper.
+
+One consequence of a jj wrapper's jj repo living inside `main`: `git worktree
+remove main`, or a `git clean -xdf` there, takes the jj repo with it, and every
+sibling workspace's registration too.
 
 ### Setting up a project
 
-Both kinds of recipe want the remote to exist first, and both leave a wrapper
+All four recipes want the remote to exist first, and all four leave a wrapper
 whose `main` checkout is where the flow starts.
 
 A NEW project — the remote must be plain and empty (no README, no `.gitignore`):
@@ -312,26 +347,54 @@ Either way, `cd myproj/main` and the first `ctrl+space>n` creates
 `myproj/<branch>` beside it. `ginit` and `jinit` mint a beads database and
 push it to the remote; `gclone` and `jclone` recover the one already there with
 `bd bootstrap`. Note the argument order: the two `init` recipes take the
-directory first, the two `clone` recipes take the remote first.
+directory first, the two `clone` recipes take the remote first. From the shell,
+`gclone`, `jclone` and `jinit` leave you in `<wrapper>/main`; `ginit` stops at
+the wrapper root — the directory that holds only the store, `main` and the
+database — so `cd main` from there.
 
 ### Converting a git wrapper to a jj wrapper
 
-jj is additive over a git repository — `jj git init --colocate` adopts one in
-place — but a *wrapper* is a layout rather than a repository, and the two
-kinds put different things at the wrapper's root. The git wrapper's root holds
-only `.git` and `.beads`, and `main` is the repository's one checkout. The jj
-wrapper's root is jj's `default` workspace, holding the files with `.beads`
-beside them, and `main` is a workspace of it. So the conversion is a rebuild
-from the remote rather than an edit in place: `jclone` into the wrapper's name
-and what comes out is the shape `jinit` builds.
+A git wrapper and a jj wrapper are the same shape — a bare `.git` at the wrapper
+root, `main` the one checkout beside it, `.beads` beside that — so converting one
+to the other is a command in place, run in the git wrapper's `main`:
 
-No in-place command does this. `jj git init --colocate` at the wrapper root has
-no working copy to put jj's workspace in — the root is bare — and run inside
-`main` it adopts the *linked worktree* instead: jj says so (`Initialized a new
-colocated jj repo inside a Git worktree`), the wrapper root stays bare, `.jj`
-lives inside a worktree that removing the worktree deletes, and every `jj
-workspace add` is registered as a worktree of the bare repository. It runs, and
-it is not the layout the recipes build.
+```bash
+cd ~/Projects/thing/main
+jj git init --colocate
+jj workspace rename main
+```
+
+jj adopts the worktree as a colocated repo, which is what keeps `git status`
+working there, and renames its one workspace from jj's `default` to `main` so
+`jj workspace list` reads like `git worktree list`. It prints `Initialized a new
+colocated jj repo inside a Git worktree` while it does that: the words are jj's,
+the result is this layout, and nothing has gone wrong. It also hints that
+`main@origin` is not tracked yet — `jj bookmark track main@origin` is the
+follow-up, and it is what `jclone` does, so the local `main` follows the
+remote's.
+
+Nothing has to be pushed first, because nothing is rebuilt: the repository, its
+branches and `.beads` all stay where they are. One thing is still worth doing
+first. jj snapshots `main`'s working copy as it adopts it, so anything untracked
+in there that should not be committed — a `.env` — belongs in the repository's
+`.gitignore` before the command runs. `.beads/` needs no entry: the database
+sits beside the checkouts, where no snapshot reaches it.
+
+Start new work from `main` afterwards. The checkouts that were already beside it
+stay plain git worktrees — jj is colocated in `main` and nowhere else — and so
+does any checkout made from inside one of them. `main` is where the key is
+worth pressing.
+
+### A wrapper built by an older jclone
+
+An older `jclone`/`jinit` put a full working copy at the wrapper root: jj's
+`default` workspace, holding the files with `.beads` beside them, and `main` a
+workspace of it. That is the shape the recipes no longer build, and it is the one
+that gave a member package's relative `-c` a root copy to bind to. It cannot be
+converted in place the way a git wrapper can — its checkout is where the new
+shape's bare store belongs, and no command turns one into the other — so the way
+across is a rebuild from the remote: `jclone` into the wrapper's name, and what
+comes out is the shape `jinit` builds.
 
 Three things have to be true first, because the rebuild keeps nothing the remote
 does not have:
@@ -345,16 +408,18 @@ does not have:
    `refs/dolt/data`. `bd dolt status` is how you see there is nothing left
    local; the rebuild recovers the database with `bd bootstrap`, which reads
    exactly that ref.
-3. **`.beads/` and `.env` are in the repository's `.gitignore`.** This is the one
-   that bites, because a git wrapper cannot show you it is missing: there
-   `.beads` sits *beside* the checkout, so git never sees it. In a jj wrapper
-   the root is a checkout, so every jj command snapshots `.beads` — and beads'
-   own `.beads/.gitignore` ignores the database while deliberately leaving
-   `config.yaml` and `metadata.json` to git, so those two are committed into the
-   project's history and pushed with it. `jinit` writes `.beads/` into its seed
-   `.gitignore` for this reason; a repository already past its seed has to say
-   it itself. The workspace directories need no entry: jj leaves a nested
-   workspace alone, which is what `main` in a jj wrapper is.
+3. **`.beads/` and `.env` are in the repository's `.gitignore`.** The old
+   wrapper needs both: its root is a checkout, so every jj command there
+   snapshots what is untracked, and an `.env` is one commit away from being
+   pushed. `.beads` is worse, because beads' own `.beads/.gitignore` ignores the
+   database while deliberately leaving `config.yaml` and `metadata.json` to git,
+   so those two are committed into the project's history and pushed with it. A
+   repository whose seed predates those entries has to say it itself. The
+   wrapper the rebuild builds needs no `.beads/` entry — the database sits
+   beside the checkouts, where no snapshot reaches it — and none for the
+   workspace directories, because jj leaves a nested workspace alone. `.env` it
+   still needs: `main` is a colocated jj workspace there, and jj snapshots what
+   is untracked in it.
 
 Then:
 
@@ -369,16 +434,23 @@ mv thing-jj thing
 
 `jclone` ends with `rex window rename main`, which is a Rex window's business:
 from a plain shell that one line is the only thing that fails. Renaming first
-and cloning into the name works as well — `git clone` refuses a directory that
-is not empty, so a `jclone` that cannot run leaves the old wrapper where it was.
+and cloning into the name works as well, and a `jclone` that refuses a directory
+already holding files stops before it makes anything, so the old wrapper is
+where it was. One that stops later leaves the directory it had made holding
+part of a wrapper — the bare `.git` once the clone has landed, `.beads` if a
+bootstrap got far enough to write it, a `setup` worktree if it stopped there, a
+`main` worktree, and a `chore/setup` branch that outlives its worktree — because
+nothing after the clone is undone.
+Remove the directory before trying again.
 
 Nothing that pointed into the old directory follows it across the rename: Rex
 tabs and `ze` entries opened in `thing/main` resolve into `thing-bak`, and they
 are the old repository — close them rather than type in them, and start again
 from `thing/main`. The `-bak` wrapper is still a repository and still a beads
 workspace, which is what makes it worth keeping until the new one has answered:
-`bd list` shows the issues, `jj workspace list` shows `default` and `main`, and
-one `ctrl+space>n` makes a checkout beside `main`. Delete it after that.
+`bd list` shows the issues, `jj workspace list` shows the old wrapper's
+`default` and `main`, and one `ctrl+space>n` makes a checkout beside `main`.
+Delete it after that.
 
 ### Installing the recipes
 
@@ -476,8 +548,8 @@ the branch name exactly as it was answered (`bug/58h`).
 
 ## Failure behaviour
 
-- Not a git worktree, not a jj workspace, or no beads database: no question is
-  asked; the error names the directory.
+- Not a git worktree, not a jj workspace, not a wrapper's bare root, or no beads
+  database: no question is asked; the error names the directory.
 - A jj or git that cannot run, or hangs: the error names the tool, and — for
   one that is not installed — the floor it has to meet, because a missing jj
   must not read as a plain git repository.
