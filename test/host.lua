@@ -82,7 +82,7 @@ local expected = fixture("ready.expected")
 -- blank line it leaves are not a row; a missing trailing newline still ends the
 -- last row.
 local rows = M.parse_rows(expected)
-eq("parse_rows: one row per bead", #rows, 3)
+eq("parse_rows: one row per bead", #rows, 4)
 eq("parse_rows: four fields a row", rows[1], { "pmm-iris-58h",
   "Phase 3 follow-on: implement bootstrap-vs-delta diff path", "task", "1" })
 eq("parse_rows: a title keeps its pipe", rows[2][2],
@@ -123,8 +123,9 @@ eq("agent_from_state: no trailing newline", M.agent_from_state("agent=pi"), "pi"
 -- The rows the questions show. The last row of each is the answer that is not
 -- data, and its id carries a NUL so no real id can collide with it.
 local items = M.bead_items(beads)
-eq("bead_items: one row a bead and then the no-bead row", #items, 4)
-eq("bead_items: last row is not a bead", items[4].id, M.NO_BEAD)
+eq("bead_items: one row a bead and then the no-bead row", #items, 5)
+eq("bead_items: last row is not a bead", items[5].id, M.NO_BEAD)
+eq("bead_items: a child bead's row is a bead's row", items[4].id, "hugin-pxhb.1")
 eq("bead_items: the type picks the icon", items[3].icon, "branch")
 eq("bead_items: the priority is the detail", items[3].detail, "P2")
 eq("bead_items: no priority says nothing",

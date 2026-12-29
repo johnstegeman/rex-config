@@ -2,8 +2,8 @@
 # `new-work.sh beads`: turn `bd ready --json` into the picker's rows.
 #
 # Kept issues come out as "id<TAB>title<TAB>issue_type<TAB>priority" sorted by
-# priority then id; molecule steps (dotted ids), molecule/gate issue types and
-# step:* labels never show up.
+# priority then id; molecule/gate issue types, ephemeral wisps and step:* labels
+# never show up, while a dotted id — a child bead — is ordinary work and does.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -150,6 +150,48 @@ elif ! grep -qF "beads: could not read the ready beads from $tmp/nowhere" "$tmp/
 elif grep -q 'cd:' "$tmp/err"; then
   fail "a bd with no database names the directory" \
     "bash's own cd error is still in: $(cat "$tmp/err")"
+fi
+
+# A child bead is ordinary work: bd names a child "<parent>.<n>", so a dotted id
+# is a child's and must come out, while a wisp (ephemeral) and a molecule step
+# (the step:* label its formula poured it with) stay out.
+cat >"$tmp/child.json" <<'EOF'
+[
+  { "id": "hugin-pxhb.1", "title": "child bead", "priority": 2, "issue_type": "bug" },
+  { "id": "pmm-iris-wisp-4k1", "title": "a wisp", "priority": 0, "issue_type": "task", "ephemeral": true },
+  { "id": "pmm-iris-mol-9q2", "title": "a step", "priority": 0, "issue_type": "task", "labels": ["step:explore"] }
+]
+EOF
+ran=$((ran + 1))
+./new-work.sh beads --bd-json "$tmp/child.json" >"$tmp/out" 2>"$tmp/err"
+status=$?
+if [ "$status" -ne 0 ]; then
+  fail "a child bead is pickable" "exit $status: $(cat "$tmp/err")"
+elif [ "$(cat "$tmp/out")" != "$(printf 'hugin-pxhb.1\tchild bead\tbug\t2')" ]; then
+  fail "a child bead is pickable" "rows: $(cat "$tmp/out")"
+fi
+
+# The query asks for every ready bead: bd's own --limit default stops at 100 and
+# the picker filters after the query, so a cap there would hide pickable beads
+# the filtering never got to see. The stand-in bd records what it was handed.
+mkdir -p "$tmp/argsbin" "$tmp/repo"
+cp -f test/fixtures/ready.json "$tmp/repo/ready.json"
+cat >"$tmp/argsbin/bd" <<EOF
+#!/bin/sh
+printf '%s\n' "\$@" >"$tmp/bd-args"
+cat "$tmp/repo/ready.json"
+EOF
+chmod +x "$tmp/argsbin/bd"
+ran=$((ran + 1))
+PATH="$tmp/argsbin:$PATH" ./new-work.sh beads --main "$tmp/repo" >"$tmp/out" 2>"$tmp/err"
+status=$?
+if [ "$status" -ne 0 ]; then
+  fail "the query asks for every ready bead" "exit $status: $(cat "$tmp/err")"
+elif [ "$(tr '\n' ' ' <"$tmp/bd-args")" != "ready --json --limit 0 " ]; then
+  fail "the query asks for every ready bead" \
+    "bd was called with: $(tr '\n' ' ' <"$tmp/bd-args")"
+elif ! diff -u test/fixtures/ready.expected "$tmp/out"; then
+  fail "the query asks for every ready bead" "output differs from test/fixtures/ready.expected"
 fi
 
 if [ "$fails" -ne 0 ]; then
