@@ -58,20 +58,26 @@ die() {
 
 # Ready beads as JSON: the fixture when one is given (tests and dry runs), else
 # `bd ready` run from the main worktree, which is the worktree every bd call
-# uses.
+# uses. --limit 0 asks for every ready bead: bd's own default stops at 100, and
+# what the picker drops it drops below, after the query, so a cap there would
+# hide pickable beads the filtering never got to see.
 ready_json() {
   local main=$1 fixture=$2
   if [ -n "$fixture" ]; then
     cat "$fixture"
   else
-    ( cd "$main" && bd ready --json )
+    ( cd "$main" && bd ready --json --limit 0 )
   fi
 }
 
 # Rows for the beads a person can actually start work on, from `bd ready --json`
-# on stdin. Out go the things that are not work: molecule steps (dotted ids),
-# molecule and gate container beads, step:* labels, and a record with no id at
-# all, which nothing could pick. A row is
+# on stdin. Out go the things that are not work, each by a field the row carries
+# rather than by its id: molecule and gate container beads by issue_type, a
+# pour's wisps by `ephemeral`, a molecule step by the `step:*` label its formula
+# poured it with, and a record with no id at all, which nothing could pick. A
+# child bead's id is dotted (`<parent>.<n>`) and it is ordinary work, so the id
+# is never read for this. bd writes no step label of its own, so a step from a
+# formula that labels nothing still shows here — see rbd-xs6p. A row is
 # "id<TAB>title<TAB>issue_type<TAB>priority", sorted by priority then id: the id
 # and the title name the bead, the type picks the row's icon, and the priority is
 # its P number. A title is flattened to one line, and a bead bd gave no priority
@@ -83,8 +89,8 @@ pickable_rows() {
       | .id //= ""
       | .priority //= 999
       | select(.id != "")
-      | select(.id | contains(".") | not)
       | select(.issue_type != "molecule" and .issue_type != "gate")
+      | select(.ephemeral != true)
       | select([.labels[]? | startswith("step:")] | any | not)
     ]
     | sort_by(.priority, .id)

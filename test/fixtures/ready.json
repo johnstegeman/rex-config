@@ -48,14 +48,16 @@
   {
     "id": "superpowers-workflow.explore",
     "title": "Metric gate: Expected action: notification",
-    "description": "Molecule step, not work a person can pick.",
+    "description": "Molecule step named the old dotted way; its step:* label is what says so.",
     "status": "open",
     "priority": 1,
     "issue_type": "task",
     "owner": "john.stegeman@gmail.com",
     "created_at": "2026-08-30T10:00:00Z",
     "updated_at": "2026-08-30T10:00:00Z",
-    "labels": null
+    "labels": [
+      "step:explore"
+    ]
   },
   {
     "id": "pmm-iris-9zz",
@@ -96,5 +98,32 @@
     "labels": [
       "step:explore"
     ]
+  },
+  {
+    "id": "hugin-pxhb.1",
+    "title": "Child of hugin-pxhb: sleeve name collides on the second pick",
+    "description": "A child bead: bd names children <parent>.<n>.",
+    "status": "open",
+    "priority": 3,
+    "issue_type": "bug",
+    "owner": "john.stegeman@gmail.com",
+    "created_at": "2026-08-30T10:04:00Z",
+    "updated_at": "2026-08-30T10:04:00Z",
+    "labels": [
+      "sleeve"
+    ]
+  },
+  {
+    "id": "pmm-iris-wisp-4k1",
+    "title": "Wisp: heartbeat tick",
+    "description": "An ephemeral wisp: bd ready leaves these out, and ephemeral is what says so.",
+    "status": "open",
+    "priority": 0,
+    "issue_type": "task",
+    "ephemeral": true,
+    "owner": "john.stegeman@gmail.com",
+    "created_at": "2026-08-30T10:05:00Z",
+    "updated_at": "2026-08-30T10:05:00Z",
+    "labels": []
   }
 ]

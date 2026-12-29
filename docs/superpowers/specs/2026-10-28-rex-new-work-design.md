@@ -202,16 +202,23 @@ project, and the flow creates it that way.
 
 ### Bead filtering
 
-`bd ready --json`, run with the **main worktree** as cwd (the project root is not
+`bd ready --json --limit 0`, run with the **main worktree** as cwd (the project root is not
 enough: in the worktrunk layout the root holds only `.git` and worktrees, and
 `bd ready` there fails with "no beads database found" — `main/.beads/redirect`
 is what resolves the DB). Fall back to the project root for a repo whose DB sits
-at the root with no separate main worktree. Then drop:
+at the root with no separate main worktree. `--limit 0` asks for every ready
+bead: bd's default stops at 100 and the filtering below happens after the
+query, so a cap there would hide pickable beads. Then drop, each by a field the
+row carries rather than by its id:
 
-- any issue whose id contains `.` — molecule steps have ids like
-  `superpowers-workflow.explore` and no repo prefix;
 - `issue_type` of `molecule` or `gate`;
-- any issue carrying a `step:*` label.
+- a row with `ephemeral: true` — a pour's wisp;
+- any issue carrying a `step:*` label — the label the formula pours a molecule
+  step with. bd writes no step label of its own, so a step from a formula that
+  labels nothing still shows here (rbd-xs6p).
+
+An id is never read for this. A child bead's id is dotted (`<parent>.<n>`) and a
+child is ordinary work, so dropping dotted ids hid every child bead.
 
 Everything remaining is a real bead. Rows are `id` + title; the description
 lives in the preview only.
